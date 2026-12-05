@@ -798,8 +798,276 @@ function formatSearchContext(search) {
 }
 
 // ============================================================
-// 8. LLM PROVIDER MANAGER — GROQ PRIMARY, GEMINI FALLBACK
+// 8. LLM SCHEDULER AND PROVIDER MANAGER — GROQ PRIMARY, GEMINI FALLBACK
 // ============================================================
+// Goals:
+//  1. Never let background work (memory triage) compete with user-facing calls.
+//  2. Respect Retry-After and remember which provider is cooling down.
+//  3. Switch providers immediately on 429 instead of sleeping, when a fallback exists.
+//  4. Let oversized requests (413) fall through to the next provider.
+//  5. Surface a real 429 to the caller when every provider is rate-limited.
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Scheduler: concurrency cap, minimum gap between call starts, and a
+// low-priority lane that only runs when nothing else is active.
+class LlmScheduler {
+    constructor({ maxConcurrent = 2, minGapMs = 250, maxLowQueue = 1 } = {}) {
+        this.maxConcurrent = maxConcurrent;
+        this.minGapMs = minGapMs;
+        this.maxLowQueue = maxLowQueue;
+        this.active = 0;
+        this.lastStart = 0;
+        this.high = [];
+        this.low = [];
+        this.timer = null;
+    }
+
+    schedule(task, { priority = 'high' } = {}) {
+        return new Promise((resolve, reject) => {
+            if (priority === 'low' && this.low.length >= this.maxLowQueue) {
+                const error = new Error('Low-priority LLM queue is full; job dropped.');
+                error.code = 'LLM_QUEUE_DROPPED';
+                return reject(error);
+            }
+            (priority === 'low' ? this.low : this.high).push({ task, resolve, reject });
+            this._pump();
+        });
+    }
+
+    _next() {
+        if (this.high.length) return this.high.shift();
+        // Background work only starts when the scheduler is completely idle.
+        if (this.low.length && this.active === 0) return this.low.shift();
+        return null;
+    }
+
+    _pump() {
+        if (this.timer || this.active >= this.maxConcurrent) return;
+        if (!this.high.length && !(this.low.length && this.active === 0)) return;
+
+        const wait = this.lastStart + this.minGapMs - Date.now();
+        if (wait > 0) {
+            this.timer = setTimeout(() => {
+                this.timer = null;
+                this._pump();
+            }, wait);
+            if (this.timer.unref) this.timer.unref();
+            return;
+        }
+
+        const job = this._next();
+        if (!job) return;
+
+        this.active += 1;
+        this.lastStart = Date.now();
+        Promise.resolve()
+            .then(job.task)
+            .then(job.resolve, job.reject)
+            .finally(() => {
+                this.active -= 1;
+                this._pump();
+            });
+
+        this._pump();
+    }
+
+    stats() {
+        return { active: this.active, queuedHigh: this.high.length, queuedLow: this.low.length };
+    }
+}
+
+const MAX_ATTEMPTS_PER_PROVIDER = 2;
+const MAX_INLINE_WAIT_MS = 6000;
+const MAX_COOLDOWN_MS = 60000;
+
+function parseRetryAfterMs(headers) {
+    const raw = headers?.['retry-after'];
+    if (raw === undefined || raw === null) return null;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds)) return Math.max(0, Math.round(seconds * 1000));
+    const date = Date.parse(raw);
+    return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
+}
+
+function safeStringify(value) {
+    try { return typeof value === 'string' ? value : JSON.stringify(value) || ''; }
+    catch { return ''; }
+}
+
+// Returns one of: 'rate_limited' | 'retry' | 'skip' | 'fatal'
+//  rate_limited: wait or switch provider
+//  retry:        transient server/network error, retry same provider once
+//  skip:         this provider cannot serve this request, try the next one
+//  fatal:        bad request/credentials, do not try anything else
+function classifyLlmError(error) {
+    const status = Number(error.response?.status || 0);
+
+    if (error.code === 'EMPTY_LLM_RESPONSE' ||
+        error.code === 'LLM_RESPONSE_VALIDATION_FAILED') return 'skip';
+    if (status === 429) return 'rate_limited';
+    if (status === 413) return 'skip';
+    if (status === 400 &&
+        /too large|context length|maximum context|reduce the length/i
+            .test(safeStringify(error.response?.data))) return 'skip';
+    if ([400, 401, 403, 404, 422].includes(status)) return 'fatal';
+    if ([408, 409, 425].includes(status) || status >= 500) return 'retry';
+    if (!status) {
+        if (['ECONNABORTED', 'ETIMEDOUT'].includes(error.code)) return 'skip';
+        if (['ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'].includes(error.code)) return 'retry';
+    }
+    return 'fatal';
+}
+
+function backoffMs(attempt) {
+    return Math.min(MAX_INLINE_WAIT_MS, 800 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 250);
+}
+
+function createGenerateReply({
+    providers,
+    http: httpClient,
+    timeoutMs,
+    maxTokens,
+    scheduler,
+    logger = console
+}) {
+    const cooldownUntil = new Map(); // provider id -> epoch ms
+
+    function isCoolingDown(provider) {
+        return (cooldownUntil.get(provider.id) || 0) > Date.now();
+    }
+
+    function logRateHeaders(providerId, headers) {
+        if (!headers) return;
+        const picked = {};
+        for (const name of [
+            'x-ratelimit-remaining-requests', 'x-ratelimit-remaining-tokens',
+            'x-ratelimit-reset-requests', 'x-ratelimit-reset-tokens', 'retry-after'
+        ]) {
+            if (headers[name] !== undefined) picked[name.replace('x-ratelimit-', '')] = headers[name];
+        }
+        if (Object.keys(picked).length) {
+            logger.log(`[LLM] Rate info (${providerId}):`, JSON.stringify(picked));
+        }
+    }
+
+    async function requestOnce(provider, messages, options) {
+        const body = {
+            model: provider.model(),
+            messages,
+            temperature: options.temperature ?? 0.7,
+            max_tokens: options.max_tokens ?? maxTokens
+        };
+        if (options.response_format) body.response_format = options.response_format;
+
+        const response = await httpClient.post(provider.apiUrl, body, {
+            timeout: options.timeout ?? timeoutMs,
+            headers: { Authorization: `Bearer ${provider.apiKey()}` }
+        });
+        logRateHeaders(provider.id, response.headers);
+
+        const reply = response.data?.choices?.[0]?.message?.content;
+        if (typeof reply !== 'string' || !reply.trim()) {
+            const error = new Error('The LLM returned an empty response.');
+            error.code = 'EMPTY_LLM_RESPONSE';
+            throw error;
+        }
+
+        const clean = reply.trim();
+        if (typeof options.validateResponse === 'function') {
+            const valid = await options.validateResponse(clean);
+            if (!valid) {
+                const error = new Error('The LLM response failed validation.');
+                error.code = 'LLM_RESPONSE_VALIDATION_FAILED';
+                throw error;
+            }
+        }
+        return clean;
+    }
+
+    async function run(messages, options) {
+        const available = providers.filter(provider => provider.apiKey());
+        if (!available.length) {
+            throw new Error('No LLM provider is configured. Set GROQ_API_KEY or GEMINI_API_KEY.');
+        }
+
+        // Providers that are not cooling down go first; order is otherwise preserved.
+        const ordered = [...available].sort(
+            (a, b) => Number(isCoolingDown(a)) - Number(isCoolingDown(b))
+        );
+
+        const deadline = Date.now() + (options.deadlineMs ?? 30000);
+        const failures = [];
+        let sawRateLimit = false;
+
+        for (let index = 0; index < ordered.length; index++) {
+            const provider = ordered[index];
+            const hasNext = index < ordered.length - 1;
+
+            for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_PROVIDER; attempt++) {
+                try {
+                    logger.log(`[LLM] ${provider.label} (${provider.model()}) attempt ${attempt}.`);
+                    const reply = await requestOnce(provider, messages, options);
+                    logger.log(`[LLM] Provider success: ${provider.id}.`);
+                    return reply;
+                } catch (error) {
+                    const kind = classifyLlmError(error);
+                    failures.push({
+                        provider: provider.id,
+                        kind,
+                        status: error.response?.status || null,
+                        code: error.code || null,
+                        message: error.message
+                    });
+                    logger.error('[LLM] Provider failed:', JSON.stringify(failures[failures.length - 1]));
+                    logRateHeaders(provider.id, error.response?.headers);
+
+                    if (kind === 'fatal') throw error;
+
+                    if (kind === 'rate_limited') {
+                        sawRateLimit = true;
+                        const waitMs = parseRetryAfterMs(error.response?.headers) ?? backoffMs(attempt);
+                        cooldownUntil.set(provider.id, Date.now() + Math.min(waitMs, MAX_COOLDOWN_MS));
+
+                        if (hasNext) break; // switch provider immediately
+                        const canWait = attempt < MAX_ATTEMPTS_PER_PROVIDER &&
+                            waitMs <= MAX_INLINE_WAIT_MS &&
+                            Date.now() + waitMs < deadline;
+                        if (!canWait) break;
+                        await sleep(waitMs);
+                        continue;
+                    }
+
+                    if (kind === 'retry') {
+                        const waitMs = backoffMs(attempt);
+                        if (attempt >= MAX_ATTEMPTS_PER_PROVIDER || Date.now() + waitMs >= deadline) break;
+                        await sleep(waitMs);
+                        continue;
+                    }
+
+                    break; // 'skip': move to the next provider
+                }
+            }
+
+            if (hasNext) logger.warn(`[LLM] Falling back from ${provider.id} to ${ordered[index + 1].id}.`);
+        }
+
+        const finalError = new Error('All configured LLM providers failed.');
+        finalError.providerFailures = failures;
+        if (sawRateLimit) {
+            // Lets the /chat error handler return its friendly rate-limit message.
+            finalError.code = 'LLM_RATE_LIMITED';
+            finalError.response = { status: 429 };
+        }
+        throw finalError;
+    }
+
+    return function generateReply(messages, options = {}) {
+        return scheduler.schedule(() => run(messages, options), {
+            priority: options.priority || 'high'
+        });
+    };
+}
 
 const LLM_PROVIDERS = [
     {
@@ -818,102 +1086,14 @@ const LLM_PROVIDERS = [
     }
 ];
 
-function isRetryableProviderError(error) {
-    const status = Number(error.response?.status || 0);
-    if ([400, 401, 403, 404, 422].includes(status)) return false;
-    if ([408, 409, 425, 429].includes(status) || status >= 500) return true;
-
-    return !status && Boolean(
-        error.code === 'ECONNABORTED' ||
-        error.code === 'ETIMEDOUT' ||
-        error.code === 'ECONNRESET' ||
-        error.code === 'ENOTFOUND' ||
-        error.code === 'EAI_AGAIN' ||
-        error.message?.includes('empty response') ||
-        error.message?.includes('empty content') ||
-        error.message?.includes('failed validation')
-    );
-}
-
-async function generateReply(messages, options = {}) {
-    const availableProviders = LLM_PROVIDERS.filter(provider => provider.apiKey());
-    if (!availableProviders.length) {
-        throw new Error('No LLM provider is configured. Set GROQ_API_KEY or GEMINI_API_KEY.');
-    }
-
-    const failures = [];
-
-    for (const provider of availableProviders) {
-        const requestBody = {
-            model: provider.model(),
-            messages,
-            temperature: options.temperature ?? 0.7,
-            max_tokens: options.max_tokens ?? MAX_RESPONSE_TOKENS
-        };
-        if (options.response_format) {
-            requestBody.response_format = options.response_format;
-        }
-
-        try {
-            console.log(`[LLM] Requesting ${provider.label} (${provider.model()}).`);
-            const response = await http.post(
-                provider.apiUrl,
-                requestBody,
-                {
-                    timeout: options.timeout ?? LLM_TIMEOUT_MS,
-                    headers: { Authorization: `Bearer ${provider.apiKey()}` }
-                }
-            );
-
-            const reply = response.data?.choices?.[0]?.message?.content;
-            if (typeof reply !== 'string' || !reply.trim()) {
-                const emptyError = new Error('The LLM returned an empty response.');
-                emptyError.code = 'EMPTY_LLM_RESPONSE';
-                throw emptyError;
-            }
-
-            const cleanReply = reply.trim();
-            if (typeof options.validateResponse === 'function') {
-                const valid = await options.validateResponse(cleanReply);
-                if (!valid) {
-                    const validationError = new Error('The LLM response failed validation.');
-                    validationError.code = 'LLM_RESPONSE_VALIDATION_FAILED';
-                    throw validationError;
-                }
-            }
-
-            console.log(`[LLM] Provider success: ${provider.id}.`);
-            return cleanReply;
-        } catch (error) {
-            failures.push({
-                provider: provider.id,
-                status: error.response?.status || null,
-                code: error.code || null,
-                message: error.message
-            });
-
-            console.error('[LLM] Provider failed:', {
-                provider: provider.id,
-                status: error.response?.status || null,
-                code: error.code || null,
-                message: error.message
-            });
-
-            if (!isRetryableProviderError(error)) {
-                throw error;
-            }
-
-            const nextProvider = availableProviders[availableProviders.indexOf(provider) + 1];
-            if (nextProvider) {
-                console.warn(`[LLM] Falling back from ${provider.id} to ${nextProvider.id}.`);
-            }
-        }
-    }
-
-    const finalError = new Error('All configured LLM providers failed.');
-    finalError.providerFailures = failures;
-    throw finalError;
-}
+const llmScheduler = new LlmScheduler({ maxConcurrent: 2, minGapMs: 250, maxLowQueue: 1 });
+const generateReply = createGenerateReply({
+    providers: LLM_PROVIDERS,
+    http,
+    timeoutMs: LLM_TIMEOUT_MS,
+    maxTokens: MAX_RESPONSE_TOKENS,
+    scheduler: llmScheduler
+});
 
 // ============================================================
 // 8A. RESPONSE NORMALIZATION — TEXT AND SPEECH
@@ -1055,6 +1235,7 @@ Return ONLY a JSON object in this exact shape:
   "verification_required": false,
   "min_independent_sources": 2,
   "clarification_question": null,
+  "contains_durable_user_fact": false,
   "context_summary": "Briefly state any relevant resolved context, or empty string.",
   "context_resolution": {
     "relation": "standalone",
@@ -1089,6 +1270,12 @@ verification is required, otherwise 2. Do not confuse multiple URLs from one pub
 independent sources. If the request is a local search, use the resolved current location;
 do not invent a more precise location.
 
+contains_durable_user_fact is true only when the latest USER message states or
+corrects a stable fact about the user (preference, base location, project,
+profession, goal, explicit decision) that would still be useful in future
+conversations. It is false for questions, one-off tasks, moods, casual remarks,
+hypotheticals, and anything the user asked not to be remembered.
+
 Allowed primary/secondary categories:
 informational, analytical, problem_solving, creative, action_oriented,
 emotional_relational, exploratory, conversational, casual_sharing.
@@ -1120,7 +1307,6 @@ CONTEXT RESOLUTION RULES:
   Do not silently continue using the previous location or launch a new search
   unless the user requests that search again.
 `;
-
 
 const SEEK_CATEGORIES = new Set([
     'informational', 'analytical', 'problem_solving', 'creative',
@@ -1245,6 +1431,8 @@ function validateSeekClassification(value) {
         verification_required: value.verification_required,
         min_independent_sources: minIndependentSources,
         clarification_question: value.clarification_question?.trim().slice(0, 500) || null,
+        // Lenient on purpose: a missing field must never break classification.
+        contains_durable_user_fact: value.contains_durable_user_fact === true,
         context_summary: value.context_summary?.trim().slice(0, 1500) || '',
         context_resolution: {
             relation: resolution.relation,
@@ -1273,6 +1461,7 @@ function unavailableSeekClassification(reason) {
             verification_required: false,
             min_independent_sources: 2,
             clarification_question: null,
+            contains_durable_user_fact: false,
             context_summary: '',
             context_resolution: {
                 relation: 'standalone',
@@ -1625,10 +1814,12 @@ ${JSON.stringify(catalogue).slice(0, 6500)}
 If nothing qualifies, return {"memories":[]}.
 `;
 
+        // Background work: runs in the low-priority lane, only when no
+        // user-facing LLM call is active, and is dropped if the lane is full.
         const raw = await generateReply([
             { role: 'system', content: 'Extract safe, explicit user memories. Return valid JSON only.' },
             { role: 'user', content: prompt }
-        ], { temperature: 0.1, max_tokens: 600 });
+        ], { temperature: 0.1, max_tokens: 600, priority: 'low', deadlineMs: 15000 });
 
         const parsed = JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
         if (!Array.isArray(parsed.memories)) {
@@ -1698,6 +1889,7 @@ If nothing qualifies, return {"memories":[]}.
             }
         }
     } catch (error) {
+        if (error.code === 'LLM_QUEUE_DROPPED') return;
         console.error('[Memory] Triage/write failed:', error.message);
     }
 }
@@ -1797,6 +1989,7 @@ app.post('/chat', async (req, res) => {
                 searchType: context.searchType,
                 verificationRequired: context.verificationRequired,
                 minIndependentSources: context.minIndependentSources,
+                durableFact: classification.contains_durable_user_fact,
                 selectedMemoryCount: memories.length
             }));
 
@@ -1879,12 +2072,16 @@ app.post('/chat', async (req, res) => {
             const session = conversations.get(sessionId);
             if (session) session.lastActivity = Date.now();
 
-            const conversationContext = buildRecentConversationContext(history, cleanMessage);
-            setImmediate(() => {
-                extractAndSaveMemories(cleanMessage, conversationContext).catch(error =>
-                    console.error('[Memory] Background task failed:', error.message)
-                );
-            });
+            // Memory triage only runs when the classifier judged that the
+            // latest user message contains a durable fact about the user.
+            if (classification.contains_durable_user_fact) {
+                const conversationContext = buildRecentConversationContext(history, cleanMessage);
+                setImmediate(() => {
+                    extractAndSaveMemories(cleanMessage, conversationContext).catch(error =>
+                        console.error('[Memory] Background task failed:', error.message)
+                    );
+                });
+            }
 
             return res.json({
                 reply,
@@ -2042,7 +2239,8 @@ app.get('/', (req, res) => {
             tavily: Boolean(process.env.TAVILY_API_KEY),
             brave: Boolean(process.env.BRAVE_SEARCH_API_KEY)
         },
-        authenticationEnabled: Boolean(process.env.JARVIS_API_KEY)
+        authenticationEnabled: Boolean(process.env.JARVIS_API_KEY),
+        llmScheduler: llmScheduler.stats()
     });
 });
 
@@ -2066,7 +2264,7 @@ app.use((error, req, res, next) => {
 const server = app.listen(PORT, async () => {
     console.log(`[Server] J.A.R.V.I.S. backend listening on port ${PORT}`);
     console.log(`[LLM] Primary model: ${GROQ_MODEL}`);
-console.log(`[LLM] Gemini fallback: ${GEMINI_MODEL} (${process.env.GEMINI_API_KEY ? 'configured' : 'not configured'})`);
+    console.log(`[LLM] Gemini fallback: ${GEMINI_MODEL} (${process.env.GEMINI_API_KEY ? 'configured' : 'not configured'})`);
     console.log(`[LLM] Response token limit: ${MAX_RESPONSE_TOKENS}`);
 
     if (!process.env.JARVIS_API_KEY) {
