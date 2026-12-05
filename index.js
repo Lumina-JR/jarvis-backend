@@ -29,6 +29,21 @@ const MAX_RETRIEVED_MEMORIES = 8;
 const MAX_MEMORY_VALUE_LENGTH = 1500;
 const SEARCH_TIMEOUT_MS = Number(process.env.SEARCH_TIMEOUT_MS) || 12000;
 const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 45000;
+// The fallback provider gets a shorter leash so a hung call cannot stall a reply for 45s.
+const GEMINI_LLM_TIMEOUT_MS = Number(process.env.GEMINI_LLM_TIMEOUT_MS) || 20000;
+const GROQ_REASONING_EFFORT = ['low', 'medium', 'high'].includes(process.env.GROQ_REASONING_EFFORT)
+    ? process.env.GROQ_REASONING_EFFORT : 'low';
+// Reasoning models spend hidden tokens before the visible answer. This headroom is
+// added on top of the visible-answer budget so the answer is not starved.
+const REASONING_HEADROOM_TOKENS = Math.max(0, Math.min(3000,
+    Number.parseInt(process.env.REASONING_HEADROOM_TOKENS || '500', 10) || 500));
+// Bounds on what the final model sees, to stay inside the tokens-per-minute budget.
+const MODEL_HISTORY_MESSAGES = 12;
+const MODEL_HISTORY_MESSAGE_CHARS = 2000;
+const MAX_EVIDENCE_RESULTS = Math.max(2, Math.min(10,
+    Number.parseInt(process.env.MAX_EVIDENCE_RESULTS || '6', 10) || 6));
+const MAX_EVIDENCE_SNIPPET_CHARS = 320;
+const MAX_EVIDENCE_SUMMARY_CHARS = 900;
 
 const MAX_RESPONSE_TOKENS = Math.max(
     100,
@@ -634,9 +649,15 @@ function extractGeminiGrounding(response) {
     };
 }
 
+// Gemini grounded search shares a small quota. After a 429, skip it for a while
+// so the other providers answer immediately instead of waiting on a doomed call.
+let geminiSearchCooldownUntil = 0;
 async function searchGeminiGrounded(query, searchType, preferredDomains = []) {
     if (!process.env.GEMINI_API_KEY) {
         return { provider: 'gemini_google_search', ok: false, reason: 'not_configured', results: [], answer: null };
+    }
+    if (Date.now() < geminiSearchCooldownUntil) {
+        return { provider: 'gemini_google_search', ok: false, reason: 'rate_limit_cooldown', results: [], answer: null };
     }
 
     const domains = [...new Set(preferredDomains)].filter(Boolean).slice(0, 8);
@@ -685,6 +706,11 @@ async function searchGeminiGrounded(query, searchType, preferredDomains = []) {
                 .filter(value => typeof value === 'string').slice(0, 8)
         };
     } catch (error) {
+        if (error.response?.status === 429) {
+            const retryAfter = Number(error.response?.headers?.['retry-after']);
+            const cooldownMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60000;
+            geminiSearchCooldownUntil = Date.now() + Math.min(cooldownMs, 10 * 60 * 1000);
+        }
         return {
             provider: 'gemini_google_search',
             ok: false,
@@ -770,6 +796,28 @@ async function searchWeb(query, plan = {}) {
     return search;
 }
 
+function trimToLength(text, limit) {
+    const value = String(text || '').replace(/\s+/g, ' ').trim();
+    if (value.length <= limit) return value;
+    const cut = value.slice(0, limit);
+    const boundary = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf(' '));
+    return (boundary > limit * 0.6 ? cut.slice(0, boundary) : cut).trim() + '...';
+}
+
+// Code-only digest: one result per publisher first (this also favours independent
+// sources), then any extras, capped so the final model call stays small.
+function digestSearchResults(results) {
+    const firstPerPublisher = [];
+    const remainder = [];
+    const seen = new Set();
+    for (const item of results) {
+        const key = independentPublisherKey(item.url) || item.url;
+        if (seen.has(key)) remainder.push(item);
+        else { seen.add(key); firstPerPublisher.push(item); }
+    }
+    return [...firstPerPublisher, ...remainder].slice(0, MAX_EVIDENCE_RESULTS);
+}
+
 function formatSearchContext(search) {
     if (!search?.ok || !search.results.length) return '';
 
@@ -782,14 +830,16 @@ function formatSearchContext(search) {
         `Minimum source threshold met: ${search.verificationMet ? 'yes' : 'no'}`
     ].join('\n'));
 
-    if (search.answer) blocks.push(`Grounded search evidence summary (not a substitute for checking cited sources):\n${search.answer}`);
+    if (search.answer) {
+        blocks.push(`Search evidence summary (not a substitute for checking cited sources):\n${trimToLength(search.answer, MAX_EVIDENCE_SUMMARY_CHARS)}`);
+    }
 
-    for (const [index, item] of search.results.entries()) {
+    for (const [index, item] of digestSearchResults(search.results).entries()) {
         blocks.push([
             `${index + 1}. ${item.title}`,
             `Source: ${item.source}`,
             item.publishedDate ? `Publication date: ${item.publishedDate}` : null,
-            item.snippet,
+            trimToLength(item.snippet, MAX_EVIDENCE_SNIPPET_CHARS),
             `Exact URL: ${item.url}`
         ].filter(Boolean).join('\n'));
     }
@@ -899,10 +949,12 @@ function safeStringify(value) {
 //  rate_limited: wait or switch provider
 //  retry:        transient server/network error, retry same provider once
 //  skip:         this provider cannot serve this request, try the next one
+//  budget:       200 OK but empty because hidden reasoning used the whole token budget
 //  fatal:        bad request/credentials, do not try anything else
 function classifyLlmError(error) {
     const status = Number(error.response?.status || 0);
 
+    if (error.code === 'LLM_TRUNCATED_BY_BUDGET') return 'budget';
     if (error.code === 'EMPTY_LLM_RESPONSE' ||
         error.code === 'LLM_RESPONSE_VALIDATION_FAILED') return 'skip';
     if (status === 429) return 'rate_limited';
@@ -951,25 +1003,51 @@ function createGenerateReply({
         }
     }
 
-    async function requestOnce(provider, messages, options) {
+    function logUsage(providerId, data, boost) {
+        const usage = data?.usage;
+        const finish = data?.choices?.[0]?.finish_reason;
+        if (!usage && !finish) return;
+        logger.log(`[LLM] Usage (${providerId}):`, JSON.stringify({
+            prompt: usage?.prompt_tokens ?? null,
+            completion: usage?.completion_tokens ?? null,
+            reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? null,
+            finish: finish ?? null,
+            budgetBoost: boost
+        }));
+    }
+
+    async function requestOnce(provider, messages, options, budgetBoost = 1) {
+        const model = provider.model();
+        const reasoningModel = typeof provider.reasoningModel === 'function' && provider.reasoningModel(model);
+        const effort = reasoningModel
+            ? (options.reasoningEffort || provider.defaultReasoningEffort || 'low')
+            : null;
+        // For reasoning models the budget covers hidden reasoning AND the visible answer.
+        const visibleBudget = options.max_tokens ?? maxTokens;
+        const totalBudget = Math.round(
+            (visibleBudget + (reasoningModel ? REASONING_HEADROOM_TOKENS : 0)) * budgetBoost
+        );
         const body = {
-            model: provider.model(),
+            model,
             messages,
             temperature: options.temperature ?? 0.7,
-            max_tokens: options.max_tokens ?? maxTokens
+            [provider.maxTokensParam || 'max_tokens']: totalBudget
         };
+        if (effort) body.reasoning_effort = effort;
         if (options.response_format) body.response_format = options.response_format;
 
         const response = await httpClient.post(provider.apiUrl, body, {
-            timeout: options.timeout ?? timeoutMs,
+            timeout: options.timeout ?? provider.timeoutMs ?? timeoutMs,
             headers: { Authorization: `Bearer ${provider.apiKey()}` }
         });
         logRateHeaders(provider.id, response.headers);
+        logUsage(provider.id, response.data, budgetBoost);
 
-        const reply = response.data?.choices?.[0]?.message?.content;
+        const choice = response.data?.choices?.[0];
+        const reply = choice?.message?.content;
         if (typeof reply !== 'string' || !reply.trim()) {
             const error = new Error('The LLM returned an empty response.');
-            error.code = 'EMPTY_LLM_RESPONSE';
+            error.code = choice?.finish_reason === 'length' ? 'LLM_TRUNCATED_BY_BUDGET' : 'EMPTY_LLM_RESPONSE';
             throw error;
         }
 
@@ -1004,10 +1082,12 @@ function createGenerateReply({
             const provider = ordered[index];
             const hasNext = index < ordered.length - 1;
 
+            let budgetBoost = 1;
             for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_PROVIDER; attempt++) {
                 try {
-                    logger.log(`[LLM] ${provider.label} (${provider.model()}) attempt ${attempt}.`);
-                    const reply = await requestOnce(provider, messages, options);
+                    logger.log(`[LLM] ${provider.label} (${provider.model()}) attempt ${attempt}` +
+                        `${budgetBoost > 1 ? ` (budget x${budgetBoost})` : ''}.`);
+                    const reply = await requestOnce(provider, messages, options, budgetBoost);
                     logger.log(`[LLM] Provider success: ${provider.id}.`);
                     return reply;
                 } catch (error) {
@@ -1023,6 +1103,14 @@ function createGenerateReply({
                     logRateHeaders(provider.id, error.response?.headers);
 
                     if (kind === 'fatal') throw error;
+
+                    if (kind === 'budget') {
+                        // The model spent its whole budget on hidden reasoning. Retry the
+                        // same provider once with a larger budget, without sleeping.
+                        if (attempt >= MAX_ATTEMPTS_PER_PROVIDER) break;
+                        budgetBoost = 2;
+                        continue;
+                    }
 
                     if (kind === 'rate_limited') {
                         sawRateLimit = true;
@@ -1075,14 +1163,19 @@ const LLM_PROVIDERS = [
         label: 'Groq',
         apiUrl: GROQ_API_URL,
         apiKey: () => process.env.GROQ_API_KEY,
-        model: () => GROQ_MODEL
+        model: () => GROQ_MODEL,
+        maxTokensParam: 'max_completion_tokens',
+        reasoningModel: model => /gpt-oss/i.test(model),
+        defaultReasoningEffort: GROQ_REASONING_EFFORT
     },
     {
         id: 'gemini',
         label: 'Gemini',
         apiUrl: GEMINI_API_URL,
         apiKey: () => process.env.GEMINI_API_KEY,
-        model: () => GEMINI_MODEL
+        model: () => GEMINI_MODEL,
+        maxTokensParam: 'max_tokens',
+        timeoutMs: GEMINI_LLM_TIMEOUT_MS
     }
 ];
 
@@ -1478,9 +1571,9 @@ async function classifySeek(message, history = [], memoryCandidates = []) {
         return unavailableSeekClassification('no_llm_provider_configured');
     }
     try {
-        const context = history.slice(-10).map(item => ({
+        const context = history.slice(-6).map(item => ({
             role: item.role,
-            content: String(item.content || '').slice(0, 1200)
+            content: String(item.content || '').slice(0, 600)
         }));
         const messages = [
             { role: 'system', content: SEEK_CLASSIFIER_SYSTEM_PROMPT }
@@ -1506,7 +1599,8 @@ async function classifySeek(message, history = [], memoryCandidates = []) {
 
         const content = await generateReply(messages, {
             temperature: 0.1,
-            max_tokens: 1200,
+            max_tokens: 800,
+            reasoningEffort: 'low',
             response_format: { type: 'json_object' },
             validateResponse(value) {
                 try {
@@ -1819,7 +1913,7 @@ If nothing qualifies, return {"memories":[]}.
         const raw = await generateReply([
             { role: 'system', content: 'Extract safe, explicit user memories. Return valid JSON only.' },
             { role: 'user', content: prompt }
-        ], { temperature: 0.1, max_tokens: 600, priority: 'low', deadlineMs: 15000 });
+        ], { temperature: 0.1, max_tokens: 600, reasoningEffort: 'low', priority: 'low', deadlineMs: 15000 });
 
         const parsed = JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
         if (!Array.isArray(parsed.memories)) {
@@ -2057,7 +2151,10 @@ app.post('/chat', async (req, res) => {
                 });
             }
 
-            messages.push(...history.slice(-MAX_HISTORY_MESSAGES));
+            messages.push(...history.slice(-MODEL_HISTORY_MESSAGES).map(item => ({
+                role: item.role,
+                content: String(item.content || '').slice(0, MODEL_HISTORY_MESSAGE_CHARS)
+            })));
             messages.push({ role: 'user', content: cleanMessage });
 
             const rawReply = await generateReply(messages);
@@ -2143,6 +2240,12 @@ app.post('/chat', async (req, res) => {
             }
             if (error.message === 'GROQ_API_KEY is not configured.') {
                 return res.status(503).json({ error: 'The AI service is not configured.' });
+            }
+
+            if (Array.isArray(error.providerFailures)) {
+                return res.status(503).json({
+                    error: 'The AI service is temporarily unavailable. Please try again shortly.'
+                });
             }
 
             return res.status(500).json({
