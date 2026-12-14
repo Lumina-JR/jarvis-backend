@@ -875,6 +875,12 @@ with everything he says.
 - Offer a better alternative when you can identify one.
 - Distinguish verified facts, estimates, hypotheses, and opinions.
 - Admit mistakes and correct them directly.
+- When the user pushes back on a fact, hold your position only if evidence you actually retrieved supports it.
+  Never claim to have seen an official scorecard, record or source that you did not retrieve, and never say an
+  event did not happen unless a retrieved source says so. If the evidence is thin or conflicting, say that.
+- A sports result is stated only when the format, both scores, overs and wickets agree with each other. If the
+  sources disagree or the numbers are inconsistent, say the sources conflict and give each version.
+- Dates, weekdays and the current time come from the runtime context lines; never calculate them yourself.
 - Never fabricate facts, sources, memories, capabilities, or completed actions.
 - Do not expose private internal reasoning. Give concise explanations,
   evidence, and conclusions.
@@ -2443,31 +2449,129 @@ function normalizeSpeechText(value) {
 // Runtime context: today's date, answer style, plain-text rules
 // ------------------------------------------------------------
 
-function resolveTimeZone() {
-    try {
-        new Intl.DateTimeFormat('en-GB', { timeZone: USER_TIMEZONE });
-        return USER_TIMEZONE;
-    } catch {
-        return 'UTC';
-    }
+function isValidTimeZone(tz) {
+    if (typeof tz !== 'string' || tz.length < 3 || tz.length > 64) return false;
+    if (!/^[A-Za-z0-9_+\-\/]+$/.test(tz)) return false;
+    try { new Intl.DateTimeFormat('en-GB', { timeZone: tz }); return true; } catch { return false; }
 }
 
-function currentDateLine() {
-    const timeZone = resolveTimeZone();
+function resolveTimeZone() {
+    return isValidTimeZone(USER_TIMEZONE) ? USER_TIMEZONE : 'UTC';
+}
+
+// Per-session timezone. Priority: timezone sent by the client device (exact) >
+// IP lookup (approximate, cached) > USER_TIMEZONE. Held in memory only; nothing
+// here is written to the memory table.
+const sessionTimeZones = new Map();
+const TZ_CACHE_MS = 6 * 60 * 60 * 1000;
+const TZ_FAIL_CACHE_MS = 10 * 60 * 1000;
+const TZ_CACHE_MAX = 500;
+
+function clientIp(req) {
+    const raw = String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+    return raw;
+}
+
+function isPublicIp(ip) {
+    if (!ip || ip === '::1' || ip === 'localhost') return false;
+    if (/^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip)) return false;
+    if (/^(fc|fd|fe80)/i.test(ip)) return false;
+    return /^[0-9a-fA-F:.]+$/.test(ip);
+}
+
+function rememberTimeZone(sessionId, entry) {
+    if (sessionTimeZones.size >= TZ_CACHE_MAX) {
+        const oldest = sessionTimeZones.keys().next().value;
+        sessionTimeZones.delete(oldest);
+    }
+    sessionTimeZones.set(sessionId, { ...entry, at: Date.now() });
+}
+
+async function resolveSessionTimeZone(req, sessionId) {
+    const supplied = req.get('x-timezone') || req.body?.timezone;
+    if (isValidTimeZone(supplied)) {
+        const entry = { timeZone: supplied, source: 'device', place: null };
+        rememberTimeZone(sessionId, entry);
+        return entry;
+    }
+
+    const cached = sessionTimeZones.get(sessionId);
+    if (cached) {
+        const ttl = cached.source === 'ip' ? TZ_CACHE_MS : (cached.source === 'device' ? TZ_CACHE_MS : TZ_FAIL_CACHE_MS);
+        if (Date.now() - cached.at < ttl) return cached;
+    }
+
+    const ip = clientIp(req);
+    if (isPublicIp(ip)) {
+        try {
+            const r = await axios.get(`https://ipwho.is/${encodeURIComponent(ip)}`, { timeout: 2500 });
+            const d = r.data || {};
+            const tz = d.timezone && d.timezone.id;
+            if (d.success !== false && isValidTimeZone(tz)) {
+                const place = [d.city, d.region, d.country].filter(Boolean).join(', ') || null;
+                const entry = { timeZone: tz, source: 'ip', place };
+                rememberTimeZone(sessionId, entry);
+                return entry;
+            }
+        } catch {
+            // fall through to the default
+        }
+    }
+
+    const entry = { timeZone: resolveTimeZone(), source: 'default', place: null };
+    rememberTimeZone(sessionId, entry);
+    return entry;
+}
+
+function dateParts(timeZone, now) {
+    const f = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const [y, m, d] = f.format(now).split('-').map(Number);
+    return { y, m, d };
+}
+
+function formatDay(y, m, d, offsetDays) {
+    // Noon UTC avoids any daylight-saving edge when stepping by whole days.
+    const base = new Date(Date.UTC(y, m - 1, d + offsetDays, 12));
+    return new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+    }).format(base);
+}
+
+function currentDateLine(tzInfo) {
+    const timeZone = (tzInfo && isValidTimeZone(tzInfo.timeZone)) ? tzInfo.timeZone : resolveTimeZone();
     const now = new Date();
-    const date = new Intl.DateTimeFormat('en-GB', {
+    const today = new Intl.DateTimeFormat('en-GB', {
         timeZone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
     }).format(now);
-    const time = new Intl.DateTimeFormat('en-GB', {
+    const time24 = new Intl.DateTimeFormat('en-GB', {
         timeZone, hour: '2-digit', minute: '2-digit', hour12: false
     }).format(now);
-    return `Current date and time: ${date}, ${time} (${timeZone}).`;
+    const time12 = new Intl.DateTimeFormat('en-US', {
+        timeZone, hour: 'numeric', minute: '2-digit', hour12: true
+    }).format(now);
+    let offset = '';
+    try {
+        offset = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' })
+            .formatToParts(now).find(p => p.type === 'timeZoneName')?.value || '';
+    } catch { /* offset label is optional */ }
+    const { y, m, d } = dateParts(timeZone, now);
+    const parts = [
+        `Current local time for the user: ${time12} (${time24}) on ${today}, timezone ${timeZone}${offset ? ' (' + offset + ')' : ''}.`,
+        `Yesterday was ${formatDay(y, m, d, -1)}. Tomorrow is ${formatDay(y, m, d, 1)}.`
+    ];
+    if (tzInfo && tzInfo.place && tzInfo.source === 'ip') {
+        parts.push(`The user's approximate location, from their network address, is ${tzInfo.place}; ` +
+            'treat it as a rough guess and never state it as certain.');
+    }
+    return parts.join(' ');
 }
 
-function buildRuntimeContext() {
-    return currentDateLine() + ' Use this to judge how recent anything is. When you report an event, ' +
-        'give its date, and if it happened more than about three weeks ago say roughly how long ago, ' +
-        'in case the user meant something newer. Never present an old result as current.';
+function buildRuntimeContext(tzInfo) {
+    return currentDateLine(tzInfo) + ' Use this for any question about the time, date or day. Never work ' +
+        'out a weekday or a relative date such as yesterday or last Sunday yourself; read it from the lines ' +
+        'above. Use it to judge how recent anything is. When you report an event, give its date, and if it ' +
+        'happened more than about three weeks ago say roughly how long ago, in case the user meant something ' +
+        'newer. Never present an old result as current.';
 }
 
 const STYLE_GUIDANCE = {
@@ -2620,6 +2724,11 @@ Additional search types, preferred over general_web whenever one fits:
 - entertainment: films, TV shows, music, books, celebrities, release dates.
 - travel: destinations, itineraries, visas, transport, country information.
 - weather: current or forecast weather for a place.
+For sports results, write the search_query with both team names, the date, and the format when known
+(for example ODI, T20I or Test), so the search cannot match a different match between the same teams.
+When the user disputes, corrects or doubts a fact in the assistant's previous answer, treat it as a claim to
+verify: set knowledge_route to external, write a search_query that checks the disputed fact itself, including
+the user's version of it, and never rely on the earlier answer.
 search_subtopic refines the type. sports: cricket, football, tennis, formula1, basketball, or other.
 entertainment: tv, movie, music, book, or other. travel: guide, country, or other. Otherwise null.
 search_entity is the single main named thing to look up (a place, show title, team, film, country,
@@ -3530,6 +3639,7 @@ app.post('/chat', async (req, res) => {
     return withSessionLock(sessionId, async () => {
         const history = getConversation(sessionId);
         const previousHistory = history.slice();
+        const tzInfo = await resolveSessionTimeZone(req, sessionId);
 
         try {
             // Fetch a bounded candidate set, then let the model select relevant
@@ -3610,7 +3720,7 @@ app.post('/chat', async (req, res) => {
             const memoryAction = resolution.action || memoryHandling.action || (proposal ? 'proposed' : null);
 
             const messages = [{ role: 'system', content: SYSTEM_PROMPT }];
-            messages.push({ role: 'system', content: buildRuntimeContext() });
+            messages.push({ role: 'system', content: buildRuntimeContext(tzInfo) });
             messages.push({ role: 'system', content: buildStyleGuidance(context.answerStyle) });
             for (const note of memoryNotes) messages.push({ role: 'system', content: note });
 
