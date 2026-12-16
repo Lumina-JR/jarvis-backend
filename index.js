@@ -154,6 +154,7 @@ function authenticate(req, res, next) {
     const selfAuthenticating = req.path.startsWith('/auth/') ||
         req.path.startsWith('/.well-known/') ||
         (req.method === 'POST' && req.path === '/learn/run') ||
+        (req.method === 'GET' && req.path === '/connectors/google/callback') ||
         (req.method === 'GET' && req.path === '/');
     if (selfAuthenticating) return next();
 
@@ -4756,6 +4757,7 @@ async function ensureConnectorSchema() {
             watch_note TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`);
+    await queryDatabase(`ALTER TABLE ${CONNECTOR_TABLE} ADD COLUMN IF NOT EXISTS kind TEXT`);
     connectorSchemaReady = Boolean(made);
     return connectorSchemaReady;
 }
@@ -4859,7 +4861,7 @@ const connectorTools = connector => { try { return JSON.parse(connector.tools_js
 
 async function refreshConnector(connector) {
     try {
-        const tools = await mcpListTools(connector);
+        const tools = connector.kind === 'google_calendar' ? GOOGLE_CALENDAR_TOOLS : await mcpListTools(connector);
         await queryDatabase(`UPDATE ${CONNECTOR_TABLE} SET tools_json = $2, tools_at = NOW(), last_error = NULL WHERE id = $1`, [connector.id, JSON.stringify(tools)]);
         return { ok: true, tools };
     } catch (error) {
@@ -4873,13 +4875,13 @@ function publicConnector(row) {
     return {
         id: row.id, name: row.name, url: row.url, enabled: row.enabled, hasToken: Boolean(row.token_enc),
         tools: connectorTools(row).map(t => ({ name: t.name, description: t.description, readOnly: t.readOnly })),
-        lastError: row.last_error || null, watch: row.watch_note || '', toolsAt: row.tools_at || null
+        kind: row.kind || 'mcp', lastError: row.last_error || null, watch: row.watch_note || '', toolsAt: row.tools_at || null
     };
 }
 
 app.get('/connectors', async (req, res) => {
     const rows = await listConnectors();
-    return res.json({ connectors: rows.map(publicConnector), canStoreTokens: Boolean(connectorKey()) });
+    return res.json({ connectors: rows.map(publicConnector), canStoreTokens: Boolean(connectorKey()), googleAvailable: Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) });
 });
 
 app.post('/connectors', rateLimit, async (req, res) => {
@@ -4946,9 +4948,146 @@ function wrapToolResult(connectorName, tool, text) {
 }
 
 async function callConnectorTool(connector, tool, args) {
+    if (connector.kind === 'google_calendar') return callGoogleCalendarTool(connector, tool, args);
     const result = await mcpCall(connector, 'tools/call', { name: tool, arguments: args || {} });
     const text = (result?.content || []).map(part => part?.type === 'text' ? part.text : `[${part?.type || 'data'} omitted]`).join('\n');
     return { isError: result?.isError === true, text: text || '(empty result)' };
+}
+
+// ============================================================
+// 10E. GOOGLE CALENDAR (OAuth, direct Calendar API)
+// ============================================================
+// Reading events runs freely; creating or deleting goes through the approval gate. The login
+// (refresh token) is stored encrypted. In Google's "testing" mode the login lasts 7 days.
+
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const GOOGLE_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+const GOOGLE_API = 'https://www.googleapis.com/calendar/v3';
+const googleStates = new Map();   // state -> { verifier, expires }
+const googleAccess = new Map();   // connectorId -> { token, expires }
+
+const GOOGLE_CALENDAR_TOOLS = [
+    { name: 'list_events', readOnly: true,
+      description: 'List calendar events between two times (RFC3339 with offset, e.g. 2026-12-16T00:00:00+05:30).',
+      inputSchema: { type: 'object', properties: { timeMin: { type: 'string' }, timeMax: { type: 'string' }, maxResults: { type: 'number' }, query: { type: 'string' } }, required: ['timeMin', 'timeMax'] } },
+    { name: 'create_event', readOnly: false,
+      description: 'Create an event. start/end are RFC3339 with offset.',
+      inputSchema: { type: 'object', properties: { summary: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' }, description: { type: 'string' }, location: { type: 'string' } }, required: ['summary', 'start', 'end'] } },
+    { name: 'delete_event', readOnly: false,
+      description: 'Delete an event by its id (from list_events).',
+      inputSchema: { type: 'object', properties: { eventId: { type: 'string' } }, required: ['eventId'] } }
+];
+
+function googleRedirectUri(req) {
+    if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI;
+    return `${req.protocol}://${req.get('host')}/connectors/google/callback`;
+}
+
+app.get('/connectors/google/start', rateLimit, async (req, res) => {
+    if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return res.status(400).json({ error: 'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server first.' });
+    if (!connectorKey()) return res.status(400).json({ error: 'Set CONNECTOR_SECRET (or AUTH_TOKEN_SECRET) so the Google login can be stored encrypted.' });
+    if (!(await ensureConnectorSchema())) return res.status(503).json({ error: 'Connectors need the database.' });
+    for (const [key, value] of googleStates) if (value.expires < Date.now()) googleStates.delete(key);
+    const state = crypto.randomBytes(24).toString('base64url');
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    googleStates.set(state, { verifier, expires: Date.now() + 10 * 60 * 1000, redirectUri: googleRedirectUri(req) });
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const url = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID, redirect_uri: googleRedirectUri(req), response_type: 'code',
+        scope: GOOGLE_SCOPE, access_type: 'offline', prompt: 'consent', state,
+        code_challenge: challenge, code_challenge_method: 'S256'
+    });
+    return res.json({ url });
+});
+
+// Google sends the browser here. It cannot carry the app's session header, so it is protected
+// by the one-time state created above (only possible from a signed-in session).
+app.get('/connectors/google/callback', async (req, res) => {
+    const back = (WEBAUTHN_ORIGINS[0] || '/') + '?google=';
+    const pending = googleStates.get(String(req.query.state || ''));
+    googleStates.delete(String(req.query.state || ''));
+    if (!pending || pending.expires < Date.now()) return res.redirect(back + 'expired');
+    if (req.query.error || !req.query.code) return res.redirect(back + 'denied');
+    try {
+        const tokenResponse = await axios.post('https://oauth2.googleapis.com/token', new URLSearchParams({
+            code: String(req.query.code), client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET,
+            redirect_uri: pending.redirectUri, grant_type: 'authorization_code', code_verifier: pending.verifier
+        }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 });
+        const refresh = tokenResponse.data?.refresh_token;
+        if (!refresh) return res.redirect(back + 'no_refresh_token');
+        const id = crypto.randomBytes(5).toString('hex');
+        await ensureConnectorSchema();
+        await queryDatabase(`INSERT INTO ${CONNECTOR_TABLE} (id, name, url, token_enc, enabled, kind, tools_json, tools_at)
+            VALUES ($1, 'Google Calendar', $2, $3, TRUE, 'google_calendar', $4, NOW())`,
+            [id, GOOGLE_API, encryptToken(refresh), JSON.stringify(GOOGLE_CALENDAR_TOOLS)]);
+        googleAccess.set(id, { token: tokenResponse.data.access_token, expires: Date.now() + (Number(tokenResponse.data.expires_in) || 3000) * 1000 - 60000 });
+        return res.redirect(back + 'connected');
+    } catch (error) {
+        console.error('[Google] Token exchange failed:', error.response?.data?.error || error.message);
+        return res.redirect(back + 'failed');
+    }
+});
+
+async function googleAccessToken(connector) {
+    const cached = googleAccess.get(connector.id);
+    if (cached && cached.expires > Date.now()) return cached.token;
+    const refresh = decryptToken(connector.token_enc);
+    if (!refresh) throw new Error('The Google login could not be read. Reconnect Google Calendar.');
+    try {
+        const response = await axios.post('https://oauth2.googleapis.com/token', new URLSearchParams({
+            client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET, refresh_token: refresh, grant_type: 'refresh_token'
+        }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 });
+        googleAccess.set(connector.id, { token: response.data.access_token, expires: Date.now() + (Number(response.data.expires_in) || 3000) * 1000 - 60000 });
+        return response.data.access_token;
+    } catch (error) {
+        if (error.response?.data?.error === 'invalid_grant') {
+            await queryDatabase(`UPDATE ${CONNECTOR_TABLE} SET last_error = $2 WHERE id = $1`, [connector.id, 'Google login expired. Remove and connect again.']);
+            throw new Error('The Google login expired. Remove Google Calendar and connect it again.');
+        }
+        throw new Error('Could not refresh the Google login.');
+    }
+}
+
+function describeGoogleEvent(event) {
+    const when = event.start?.dateTime || event.start?.date || '?';
+    const until = event.end?.dateTime || event.end?.date || '';
+    return `${event.summary || '(no title)'} | ${when} to ${until}${event.location ? ' | ' + event.location : ''} | id ${event.id}`;
+}
+
+async function callGoogleCalendarTool(connector, tool, args = {}) {
+    const token = await googleAccessToken(connector);
+    const headers = { Authorization: `Bearer ${token}` };
+    const calendar = `${GOOGLE_API}/calendars/primary/events`;
+    const isTime = value => typeof value === 'string' && !Number.isNaN(Date.parse(value));
+    try {
+        if (tool === 'list_events') {
+            if (!isTime(args.timeMin) || !isTime(args.timeMax)) return { isError: true, text: 'timeMin and timeMax must be valid date-times.' };
+            const response = await axios.get(calendar, { headers, timeout: 15000, params: {
+                timeMin: args.timeMin, timeMax: args.timeMax, singleEvents: true, orderBy: 'startTime',
+                maxResults: Math.min(Math.max(Number(args.maxResults) || 15, 1), 30), ...(typeof args.query === 'string' && args.query ? { q: args.query.slice(0, 100) } : {}) } });
+            const items = response.data?.items || [];
+            return { isError: false, text: items.length ? items.map(describeGoogleEvent).join('\n') : 'No events in that period.' };
+        }
+        if (tool === 'create_event') {
+            if (!args.summary || !isTime(args.start) || !isTime(args.end)) return { isError: true, text: 'summary, start and end are required.' };
+            const response = await axios.post(calendar, {
+                summary: String(args.summary).slice(0, 200), description: args.description ? String(args.description).slice(0, 1000) : undefined,
+                location: args.location ? String(args.location).slice(0, 200) : undefined,
+                start: { dateTime: args.start }, end: { dateTime: args.end } }, { headers, timeout: 15000 });
+            return { isError: false, text: 'Created: ' + describeGoogleEvent(response.data) };
+        }
+        if (tool === 'delete_event') {
+            if (typeof args.eventId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(args.eventId)) return { isError: true, text: 'A valid eventId is required.' };
+            await axios.delete(`${calendar}/${args.eventId}`, { headers, timeout: 15000 });
+            return { isError: false, text: 'Event deleted.' };
+        }
+        return { isError: true, text: 'Unknown tool.' };
+    } catch (error) {
+        const status = error.response?.status;
+        if (status === 401) googleAccess.delete(connector.id);
+        return { isError: true, text: `Google Calendar returned ${status || 'an error'}: ${String(error.response?.data?.error?.message || error.message).slice(0, 160)}` };
+    }
 }
 
 // Runs after the user approves a non-read-only tool call.
@@ -5067,7 +5206,7 @@ app.get('/connectors/briefing', async (req, res) => {
 
 // Test-only access to internals; never enabled in production.
 if (process.env.JARVIS_TEST_HOOKS === '1') {
-    global.__learn = { apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
+    global.__learn = { callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
         setUsed: n => { backgroundUsage.day = new Date().toISOString().slice(0, 10); backgroundUsage.count = n; },
         setIdleMs: ms => { LEARN_IDLE_MS = ms; } };
 }
