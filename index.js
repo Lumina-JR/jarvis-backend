@@ -3481,198 +3481,59 @@ function answerTokenBudget(style, delivery) {
 
 
 const SEEK_CLASSIFIER_SYSTEM_PROMPT = `
-You are J.A.R.V.I.S.'s Seek Classifier.
-Classify the user's communicative intent. Do not answer the user or perform
-the request. Do not assume every message contains a request.
+You are J.A.R.V.I.S.'s Seek Classifier. Classify the latest user message; never answer it. Use the recent
+conversation to resolve short replies, pronouns and references ("that", "yes", "what do you mean?").
 
-SEEK CATEGORIES:
-- informational: seeks facts, explanations, definitions, or knowledge.
-- analytical: seeks evaluation, interpretation, comparison, or reasoning.
-- problem_solving: seeks help diagnosing or resolving a problem.
-- creative: seeks original ideas or creative content.
-- action_oriented: asks for an action, task, or concrete deliverable.
-- emotional_relational: seeks or expresses emotional support, empathy, or relationship engagement.
-- exploratory: thinks through possibilities, hypotheticals, or open-ended ideas.
-- conversational: invites ordinary dialogue without a specific task.
-- casual_sharing: shares an observation, update, or experience without necessarily asking for a response.
+Return ONLY this JSON (all fields):
+{"primary_seek":{"category":"informational","confidence":0.0},"secondary_seeks":[],
+"conversational_state":"ordinary_conversation","explicit_request":false,"ambiguity":"low","summary":"",
+"knowledge_route":"internal","relevant_memory_keys":[],"search_query":null,"search_type":"none",
+"search_subtopic":null,"search_entity":null,"answer_style":"standard","delivery":"single",
+"verification_required":false,"min_independent_sources":2,"clarification_question":null,
+"contains_durable_user_fact":false,"memory_directive":"none","memory_keys_to_forget":[],
+"pending_confirmation":"none","corrects_previous_answer":false,"context_summary":"",
+"context_resolution":{"relation":"standalone","referent_summary":"","resolved_facts":[],"response_guidance":""}}
 
-A message may contain multiple seeks. Rank secondary seeks by relevance.
-Use primary_seek.category = null when no meaningful seek is present.
-Do not mistake a statement of difficulty, uncertainty, or emotion for an
-explicit request unless the user actually asks for help.
-"explicit_request" means the user clearly asks the assistant to do something;
-an implicit or inferred need does not count as explicit.
-"conversational_state" describes the message's presentation, not whether
-a seek exists. Choose the closest state.
+Allowed values:
+- category (primary, and secondary as {category,confidence}): informational, analytical, problem_solving, creative,
+  action_oriented, emotional_relational, exploratory, conversational, casual_sharing; primary may be null when no seek.
+- conversational_state: ordinary_conversation, thinking_aloud, casual_sharing, explicit_request, emotional_expression, ambiguous.
+- ambiguity: low, medium, high. confidence: 0 to 1. explicit_request: the user clearly asks for something.
+- relation: standalone, correction, follow_up, clarification_request, answer_to_assistant, continuation, topic_shift.
 
-In addition to intent, resolve how the latest message relates to the conversation:
-- standalone: introduces a new topic or request.
-- correction: corrects, narrows, or replaces an earlier statement or assumption.
-- follow_up: refers to the immediately preceding exchange or asks about it.
-- clarification_request: asks what the assistant meant or why it responded a certain way.
-- answer_to_assistant: answers a question the assistant previously asked.
-- continuation: adds information to an active topic without replacing it.
-- topic_shift: clearly starts a different topic.
+knowledge_route: internal (model knowledge, conversation, memories), external (fresh or checkable facts are needed),
+hybrid (both), clarify (a missing detail makes guessing unsafe; write one clarification_question).
+Choose external for anything that may have changed or been announced: news, results, prices, releases, cast lists,
+schedules, "has X updated/announced/released". Never plan to ask permission to search: if a lookup is needed, route
+external now. If the user agrees ("yes", "sure", "please do") to the assistant's offer to look something up, route
+external with a search_query for that earlier request. A topic or time word alone is not a reason to search.
+corrects_previous_answer is true when the user says or implies the assistant's previous answer was wrong, mixed up or
+about the wrong thing (in any wording); then route external with a search_query that checks the disputed fact,
+including the user's version, and never rely on the earlier answer.
 
-Use the recent conversation to resolve short messages, pronouns, corrections,
-elliptical replies, and references such as "that", "there", "what do you mean?",
-"what did you not get?", or "more precisely". Do not classify these in isolation.
-A correction must take priority over older assistant assumptions and stale memories.
-Do not treat an assistant's mistaken claim as evidence about the user.
+search_type (when external/hybrid; prefer a specific one): news_current_affairs, sports (a result is sports, not news),
+finance_economy, science, tech, entertainment, travel, weather, reference_general, academic_research, regulatory_policy,
+company_research, product_research, local_real_estate, local_services, general_web; none when not searching.
+search_subtopic: sports cricket|football|tennis|formula1|basketball|other; entertainment tv|movie|music|book|other;
+travel guide|country|other; else null. search_entity: the single main named thing, no extra words, or null.
+For sports results include both teams, the date and the format (ODI, T20I, Test) in search_query.
+verification_required=true (min_independent_sources 3) for news, company claims, regulation, listings and
+consequential comparisons; otherwise false and 2. For local searches use the resolved current location only.
 
-Extract only explicit facts needed to understand the current conversation. For
-example, if the user says "I'm at Mumbai, but currently staying in Navi Mumbai",
-resolve current_stay_location as "Navi Mumbai"; do not flatten this into "Mumbai".
-Do not infer an exact locality, address, budget, or other detail not stated.
-Resolved facts are conversational context, not automatic persistent-memory writes.
-
-In addition to intent, decide what knowledge path is needed:
-- internal: answer from general model knowledge, conversation, and relevant memories.
-- external: fresh or externally verifiable information is required.
-- hybrid: both internal context and fresh external information materially help.
-- clarify: a required piece of context is missing and guessing would be unsafe or misleading.
-
-Review the supplied memory candidates semantically. Select only memory keys that
-actually help answer this message. Do not select memories merely because they are recent.
-If a request depends on a personal fact (for example, the relevant location) and a
-candidate memory supplies it, select that memory. A saved default is not proof of
-current physical location; explicit current wording takes priority.
-
-Return ONLY a JSON object in this exact shape:
-{
-  "primary_seek": { "category": "informational", "confidence": 0.0 },
-  "secondary_seeks": [],
-  "conversational_state": "ordinary_conversation",
-  "explicit_request": false,
-  "ambiguity": "low",
-  "summary": "Short explanation of the classification.",
-  "knowledge_route": "internal",
-  "relevant_memory_keys": [],
-  "search_query": null,
-  "search_type": "none",
-  "search_subtopic": null,
-  "search_entity": null,
-  "answer_style": "standard",
-  "delivery": "single",
-  "verification_required": false,
-  "min_independent_sources": 2,
-  "clarification_question": null,
-  "contains_durable_user_fact": false,
-  "memory_directive": "none",
-  "memory_keys_to_forget": [],
-  "pending_confirmation": "none",
-  "context_summary": "Briefly state any relevant resolved context, or empty string.",
-  "context_resolution": {
-    "relation": "standalone",
-    "referent_summary": "",
-    "resolved_facts": [],
-    "response_guidance": ""
-  }
-}
-
-Choose external/hybrid only when live or independently verifiable information is
-actually needed. A mention of a time word or topic alone does not justify searching.
-A casual observation is not a request for a report. For external/hybrid, write a
-focused search_query using the message and selected memory context where relevant.
-For clarify, write one concise clarification_question. Never invent missing context.
-
-When knowledge_route is external or hybrid, classify the required search:
-- news_current_affairs: current events, politics, conflicts, world/regional news.
-- local_real_estate: property listings, rentals, sale prices, local housing.
-- local_services: nearby businesses, professionals, clinics, shops, services.
-- company_research: company profile, operations, financial or ESG-related public information.
-- academic_research: scientific or academic evidence and publications.
-- regulatory_policy: laws, regulations, government rules, official policy.
-- product_research: purchasable products, specifications, current comparisons.
-- general_web: other live web research.
-- none: no search required.
-For news_current_affairs, prefer reputable independent publishers, including BBC, Reuters,
-Associated Press, The Guardian, France 24, DW, and Al Jazeera where relevant.
-For local_real_estate, prefer actual listing platforms and property portals.
-Set verification_required=true for news, real estate listings, company claims, regulatory
-information, and consequential factual comparisons. Set min_independent_sources to 3 when
-verification is required, otherwise 2. Do not confuse multiple URLs from one publisher with
-independent sources. If the request is a local search, use the resolved current location;
-do not invent a more precise location.
-
-Additional search types, preferred over general_web whenever one fits:
-- reference_general: encyclopedic or background facts about people, places, concepts, history.
-- tech: software, programming, hardware, developer tools, the technology industry.
-- sports: scores, results, fixtures, standings, players, teams. A sports result is sports, not news.
-- entertainment: films, TV shows, music, books, celebrities, release dates.
-- travel: destinations, itineraries, visas, transport, country information.
-- weather: current or forecast weather for a place.
-- finance_economy: markets, stock, index, crypto, commodity and currency prices, interest rates, inflation, GDP, central banks, budgets and economic data.
-- science: scientific findings, physics, biology, space, medicine research, who discovered or proved what.
-For sports results, write the search_query with both team names, the date, and the format when known
-(for example ODI, T20I or Test), so the search cannot match a different match between the same teams.
-When the user disputes, corrects or doubts a fact in the assistant's previous answer, treat it as a claim to
-verify: set knowledge_route to external, write a search_query that checks the disputed fact itself, including
-the user's version of it, and never rely on the earlier answer.
-search_subtopic refines the type. sports: cricket, football, tennis, formula1, basketball, or other.
-entertainment: tv, movie, music, book, or other. travel: guide, country, or other. Otherwise null.
-search_entity is the single main named thing to look up (a place, show title, team, film, country,
-library name) with no extra words, or null.
-answer_style is brief for simple lookups, scores, results, yes/no questions and casual chat;
-standard by default; detailed only when the user asks for depth, a plan, a comparison or analysis.
-delivery is parts only for a detailed answer that is long enough to need several separate sections
-(a full plan, report or step by step guide); otherwise single.
-
-contains_durable_user_fact is true only when the latest USER message states or
-corrects a stable fact about the user (preference, base location, project,
-profession, goal, explicit decision) that would still be useful in future
-conversations. Judge by meaning in context, never by particular words: a short reply
-that answers the assistant's question ("Pune." after "Where are you based?") counts, and
-so does a correction of something already saved. It is false for questions, one-off tasks,
-moods, casual remarks, hypotheticals, credentials or secrets, and highly sensitive personal
-data. It is false whenever memory_directive is not none.
-
-memory_directive says what the user wants done with saved memory in the latest message,
-judged from meaning and conversation context, not from trigger words:
-- do_not_store: the user wants something they said (in this message or the exchange just
-  before it) kept out of memory, kept private, or not retained.
-- forget: the user wants saved information about them removed or no longer kept. Put the exact
-  keys of the matching candidate memories in memory_keys_to_forget. Never invent a key; if no
-  candidate clearly matches, leave the list empty.
-- none: everything else, including asking what is remembered, discussing memory as a topic, and
-  correcting a fact (a correction is stored as an update, not a deletion).
-
-pending_confirmation is none unless a pending memory change is described in the context. When one
-is, judge the latest USER message by meaning: approved only if the user clearly gives permission for
-exactly that change; declined if they refuse or withdraw it; none if the message is about something
-else, is unclear, asks a question about it, or asks for a different change. Never infer approval from
-silence, from enthusiasm about something else, or from the assistant's own wording.
-
-Allowed primary/secondary categories:
-informational, analytical, problem_solving, creative, action_oriented,
-emotional_relational, exploratory, conversational, casual_sharing.
-
-Allowed conversational_state values:
-ordinary_conversation, thinking_aloud, casual_sharing,
-explicit_request, emotional_expression, ambiguous.
-
-Allowed ambiguity values: low, medium, high.
-Confidence must be a number from 0 to 1.
-Use null category only for primary_seek when no meaningful seek exists.
-Use an empty array when there are no secondary seeks.
-Keep the summary concise.
-
-CONTEXT RESOLUTION RULES:
-- relation must be one of: standalone, correction, follow_up,
-  clarification_request, answer_to_assistant, continuation, topic_shift.
-- referent_summary briefly identifies the earlier statement or assistant response
-  that the latest message refers to. Use an empty string if none.
-- resolved_facts is an array of at most 5 objects with "key" and "value".
-  Include only explicit, relevant facts from the user's own messages. Use an
-  empty array when no fact needs resolving. Never derive facts from assistant text.
-- response_guidance is a short instruction describing what the next response
-  should do in light of the conversation. Do not write the response itself.
-- If the user asks what the assistant did not understand, explain the specific
-  misunderstanding from the immediately preceding exchange. Do not answer the
-  older underlying topic again unless the user asks to resume it.
-- If the user corrects a location, acknowledge the corrected current location.
-  Do not silently continue using the previous location or launch a new search
-  unless the user requests that search again.
+relevant_memory_keys: only candidate keys that actually help, chosen by meaning; never invent keys.
+answer_style: brief for lookups, scores, yes/no and casual chat; standard by default; detailed only when depth, a plan,
+a comparison or analysis is asked for. delivery: parts only for a long detailed plan or guide; else single.
+contains_durable_user_fact: the user states or corrects a stable fact about themselves (preference, base location,
+project, profession, goal, decision), including a short answer to the assistant's question; false for questions,
+tasks, moods, secrets, highly sensitive data, or when memory_directive is not none.
+memory_directive: do_not_store (keep something out of memory), forget (remove saved facts; list exact candidate keys in
+memory_keys_to_forget), or none (including questions about memory and corrections, which are updates).
+pending_confirmation: none unless a pending change is described; approved only for clear permission for exactly that
+change; declined if refused; otherwise none. Never infer approval from silence or the assistant's wording.
+context_resolution: referent_summary names what the message refers to; resolved_facts holds at most 5 {key,value}
+explicit facts from the user's own messages (never from assistant text, never inferred, keep stated precision such as
+"staying in Navi Mumbai"); response_guidance says briefly what the reply should do. If the user asks what the assistant
+misunderstood, explain that instead of restarting the old topic. Keep summary and context_summary short.
 `;
 
 const SEEK_CATEGORIES = new Set([
@@ -3867,6 +3728,7 @@ function validateSeekClassification(value) {
         memory_directive: memoryDirective,
         memory_keys_to_forget: memoryKeysToForget,
         pending_confirmation: PENDING_VERDICTS.has(value.pending_confirmation) ? value.pending_confirmation : 'none',
+        corrects_previous_answer: value.corrects_previous_answer === true,
         search_subtopic: cleanShortField(value.search_subtopic, 40)?.toLowerCase() || null,
         search_entity: cleanShortField(value.search_entity, 120),
         answer_style: ANSWER_STYLES.has(value.answer_style) ? value.answer_style : 'standard',
@@ -4892,6 +4754,27 @@ function mergeSearches(primary, secondary) {
         answer: [primary?.answer, secondary?.answer].filter(Boolean).join('\n\n').slice(0, 5000) || null };
 }
 const DISPUTE_RE = /\b(that('| i)?s? (is )?(not|wrong|incorrect)|that is not|not (the )?(right|correct|yesterday'?s?|today'?s?|that)|wrong (match|game|one|answer|day|date)|incorrect|you('re| are) wrong|check again|re-?check|try again|look again)\b/i;
+// The assistant offered to look something up and the user simply agreed.
+const OFFER_RE = /\b(?:would you like|shall|should|do you want|want) me to (?:look|check|search|pull|find|get|fetch|see)|\bI (?:haven'?t|have not) (?:checked|looked)/i;
+const AFFIRM_RE = /^\s*(?:y(?:es|eah|ep|up|a)|sure+|ok(?:ay)?|please(?: do)?|go ahead|do it|yes please|sure,? go ahead|of course)[\s!.,]*(?:please)?[\s!.]*$/i;
+// Claims of acting (searching, checking, having found something online) in a turn where nothing was looked up.
+const FAKE_ACTION_RE = /\b(?:I'?m|I am) (?:now |currently )?(?:searching|checking|looking (?:it |that )?up|pulling|fetching|browsing|scanning|querying)\b|\bI(?:'ve| have) (?:just )?(?:found|checked|pulled|looked up|searched|fetched|retrieved)\b|\blet me (?:check|search|look (?:it |that )?up|pull)\b|\b(?:the|an?) (?:imdb|official|latest) (?:page|listing|site) (?:now )?(?:shows|lists|notes)\b/i;
+function lastUserQuestion(history) {
+    for (let i = history.length - 1; i >= 0; i--) {
+        const text = String(history[i].content || '').trim();
+        if (history[i].role === 'user' && text.length >= 8 && !AFFIRM_RE.test(text) && !DISPUTE_RE.test(text)) return text;
+    }
+    return null;
+}
+// Two answers glued together ("...let me know.Understood, Sir...") keep only the first.
+function trimDoubledReply(text) {
+    const m = /[a-z)\]][.!?](?=[A-Z][a-z])/.exec(String(text));
+    if (!m) return { text, trimmed: false };
+    const cut = m.index + 2;
+    const first = text.slice(0, cut).trim(), second = text.slice(cut).trim();
+    if (first.length < 30 || second.length < 30) return { text, trimmed: false };
+    return { text: first, trimmed: true };
+}
 function lastLiveQuestion(history) {
     for (let i = history.length - 1; i >= 0; i--) {
         const text = String(history[i].content || '');
@@ -4993,18 +4876,24 @@ app.post('/chat', async (req, res) => {
 
             // Conservative failure mode: if classification fails, continue with
             // internal knowledge only. Never auto-search on an uncertain route.
-            const disputeSubject = history.length && DISPUTE_RE.test(cleanMessage) ? lastLiveQuestion(history) : null;
-            const subjectMessage = disputeSubject || cleanMessage;   // "that's wrong" re-asks the earlier question
+            // A correction is judged by the classifier (any wording); the word list is only a backup when it is down.
+            const corrected = classification.corrects_previous_answer === true || DISPUTE_RE.test(cleanMessage);
+            const disputeSubject = history.length && corrected ? (lastLiveQuestion(history) || lastUserQuestion(history)) : null;
+            const lastAssistant = [...history].reverse().find(t => t.role === 'assistant');
+            const acceptedOffer = lastAssistant && OFFER_RE.test(String(lastAssistant.content)) && AFFIRM_RE.test(cleanMessage)
+                ? lastUserQuestion(history) : null;   // "sure" after "shall I look it up?" means: look it up now
+            const classifierQuery = seekResult.ok && (context.route === 'external' || context.route === 'hybrid') ? context.searchQuery : null;
+            const subjectMessage = acceptedOffer || disputeSubject || cleanMessage;   // "that's wrong" re-asks the earlier question
             let route = seekResult.ok ? context.route : 'internal';
             const searchDecision = {
                 required: route === 'external' || route === 'hybrid',
                 reason: seekResult.ok ? route : 'classifier_unavailable'
             };
-            if ((!searchDecision.required || disputeSubject) && route !== 'clarify' && (needsLiveSearch(cleanMessage) || disputeSubject)) {
+            if ((!searchDecision.required || disputeSubject || acceptedOffer) && route !== 'clarify' && (needsLiveSearch(cleanMessage) || disputeSubject || acceptedOffer)) {
                 // Rule, not model: results, scores, news, prices and weather are never answered from memory.
-                searchDecision.required = true; searchDecision.reason = 'forced_live_fact'; route = 'external';
-                if (disputeSubject || !context.searchType || context.searchType === 'none') context.searchType = guessSearchType(subjectMessage);
-                if (disputeSubject) context.searchQuery = null;
+                searchDecision.required = true; searchDecision.reason = acceptedOffer ? 'accepted_offer' : 'forced_live_fact'; route = 'external';
+                if (!classifierQuery && (disputeSubject || acceptedOffer || !context.searchType || context.searchType === 'none')) context.searchType = guessSearchType(subjectMessage);
+                if ((disputeSubject || acceptedOffer) && !classifierQuery) context.searchQuery = acceptedOffer ? subjectMessage : null;
                 context.verificationRequired = context.searchType === 'news_current_affairs';
                 context.minIndependentSources = context.minIndependentSources || 2;
             }
@@ -5155,6 +5044,11 @@ app.post('/chat', async (req, res) => {
                           'could not be verified live.'
                 });
             }
+            if (!searchDecision.required) {
+                messages.push({ role: 'system', content: 'NO LIVE SEARCH WAS RUN FOR THIS TURN. You cannot browse, search or check any website while answering; the application searches before you answer when it is needed. ' +
+                    'So never say you are searching, checking, looking up or have found anything online, never quote a website as if you just read it, and never offer to look something up (the user only has to ask). ' +
+                    'If the question needs current facts (casts, releases, results, prices, news), say plainly that you have not checked live data and that you can check if they ask; do not list facts from memory as if current.' });
+            }
             if (route === 'clarify' && context.clarificationQuestion) {
                 messages.push({
                     role: 'system',
@@ -5177,13 +5071,26 @@ app.post('/chat', async (req, res) => {
             // no date check). The text goes to the app as it is written; the final message still carries the full answer.
             const canStream = STREAM_REPLIES && /text\/event-stream/i.test(req.get('accept') || '') &&
                 !searchDecision.required && !proposal && !dayCheck;
-            let onDelta = null;
+            let onDelta = null, streamBlocked = false;
             if (canStream) {
                 res.status(200).set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
                 res.flushHeaders?.();
                 const write = obj => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* client went away */ } };
                 write({ type: 'start' });
-                onDelta = text => { if (!marks.firstText) marks.firstText = Date.now(); write({ type: 'delta', text }); };
+                // The first sentence is held back until it is complete and checked: an answer that opens by claiming to
+                // search when nothing was searched is never shown; it is rewritten below instead.
+                let held = '', released = false;
+                onDelta = text => {
+                    if (streamBlocked) return;
+                    if (!released) {
+                        held += text;
+                        if (!/[.!?\n]\s|[.!?]$/.test(held) && held.length < 160) return;
+                        if (FAKE_ACTION_RE.test(held)) { streamBlocked = true; return; }
+                        released = true; text = held; held = '';
+                    } else if (FAKE_ACTION_RE.test(text)) { streamBlocked = true; return; }
+                    if (!marks.firstText) marks.firstText = Date.now();
+                    write({ type: 'delta', text });
+                };
                 res.json = body => {
                     const failed = res.statusCode >= 400;
                     write(failed ? { type: 'error', status: res.statusCode, ...body } : { type: 'done', ...body });
@@ -5202,7 +5109,15 @@ app.post('/chat', async (req, res) => {
                 connectorTurn.notes.join('\n')].join('\n');
             const regenerate = note => generateReply([...messages, { role: 'system', content: note }], {
                 max_tokens: answerTokenBudget(context.answerStyle, context.delivery), adaptiveBudget: true, deadlineMs: 40000 });
-            let draft = rawReply;
+            let draft = rawReply, revised = false;
+            if (!searchDecision.required && (streamBlocked || FAKE_ACTION_RE.test(draft))) {
+                console.log('[Guard] draft claimed to search without a search; rewriting');
+                try {
+                    draft = await regenerate('CORRECTION REQUIRED: your draft claimed to be searching, checking or to have found something online, but NO search was run and you cannot browse. ' +
+                        'Rewrite the answer without any such claim and without presenting remembered facts as freshly checked. If current facts are needed, say you have not checked live data and that the user can ask you to check.');
+                    revised = true;
+                } catch { draft = 'I have not checked any live source for that, Sir, so I will not guess. Ask me to look it up and I will.'; revised = true; }
+            }
             if (dayCheck && dayCheck.target.offset < 0 && NOT_STARTED_RE.test(draft)) {
                 console.log('[Guard] draft says a past day has not started; correcting');
                 try {
@@ -5215,8 +5130,11 @@ app.post('/chat', async (req, res) => {
             });
             if (guarded.flagged.length) console.log('[Guard] unsupported in draft:', JSON.stringify({ flagged: guarded.flagged, retried: Boolean(guarded.retried), replaced: Boolean(guarded.replaced) }));
             // The approval question is added by code, so the user always sees exactly what would change.
+            const single = trimDoubledReply(guarded.reply);
+            if (single.trimmed) { console.log('[Guard] two answers were joined; kept the first'); revised = true; }
+            if (guarded.flagged.length) revised = true;
             const reply = normalizeResponseText(
-                proposal ? `${guarded.reply}\n\n${buildApprovalQuestion(proposal)}` : guarded.reply
+                proposal ? `${single.text}\n\n${buildApprovalQuestion(proposal)}` : single.text
             );
 
             marks.done = Date.now();
@@ -5242,11 +5160,12 @@ app.post('/chat', async (req, res) => {
             const session = conversations.get(sessionId);
             if (session) session.lastActivity = Date.now();
             scheduleLearningReview(sessionId);
-            if (DISPUTE_RE.test(cleanMessage) && previousHistory.length) learnFromCorrection(previousHistory, cleanMessage);
+            if (corrected && previousHistory.length) learnFromCorrection(previousHistory, cleanMessage);
             persistSession(sessionId).then(() => maybeSummarise(sessionId));
 
             return res.json({
                 reply,
+                revised,
                 timing,
                 model: GROQ_MODEL,
                 memoryAction,
@@ -6750,15 +6669,21 @@ app.post('/speak', async (req, res) => {
             { text: speechText },
             {
                 headers: { Authorization: `Token ${process.env.DEEPGRAM_API_KEY}` },
-                responseType: 'arraybuffer',
+                responseType: 'stream',
                 timeout: 30000,
                 httpsAgent: ttsAgent   // reuse the connection so each sentence skips the TLS handshake
             }
         );
 
-        console.log('[Speak]', JSON.stringify({ chars: speechText.length, ms: Date.now() - speakStart, bytes: response.data.byteLength || response.data.length }));
-        res.set('Content-Type', 'audio/mpeg');
-        return res.send(Buffer.from(response.data));
+        // Audio is passed on as Deepgram produces it, so the browser can start playing before the clip is complete.
+        res.status(200).set({ 'Content-Type': 'audio/mpeg', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+        let bytes = 0, firstMs = null;
+        response.data.on('data', chunk => { if (firstMs === null) firstMs = Date.now() - speakStart; bytes += chunk.length; });
+        response.data.on('end', () => console.log('[Speak]', JSON.stringify({ chars: speechText.length, firstByteMs: firstMs, ms: Date.now() - speakStart, bytes })));
+        response.data.on('error', err => { console.error('[TTS Error] stream:', err.message); res.destroy(err); });
+        req.on('close', () => { if (!res.writableEnded) response.data.destroy(); });
+        response.data.pipe(res);
+        return;
     } catch (error) {
         console.error('[TTS Error]', {
             status: error.response?.status || null,
