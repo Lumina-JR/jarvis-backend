@@ -3297,6 +3297,117 @@ function buildRuntimeContext(tzInfo) {
 // Self-knowledge: what JARVIS itself is and has done, so it never answers questions about itself from the base
 // model's training data. Counts and recent topics come from the database (cached for a minute).
 // ------------------------------------------------------------
+// ------------------------------------------------------------
+// SELF RECORD: JARVIS's knowledge of itself lives in the database, not in the language model.
+// Kinds: 'change' (what changed in a release; filled from git commit messages on each deploy, with the
+// release notes below as a fallback), 'lesson' (what went wrong in a conversation and what to do next time,
+// written after the user corrects it). A short summary goes into every reply prompt; /self returns all of it.
+// ------------------------------------------------------------
+const SELF_TABLE = 'public.jarvis_self';
+const RELEASE_NOTES = [
+    'Learns on its own: hourly curiosity rounds (interests, the thread it chose last time, or random Wikipedia/arXiv) saved as self-learned notes with sources',
+    'Per-topic source chains (sports, finance, news, science, weather) with Tavily as fallback, and date checks so stale results are skipped',
+    'Streams answers and speaks the first clause while the rest is still being written',
+    'Keeps a self record: a changelog of its own updates and lessons from its mistakes'
+];
+const BUILT_FROM = 'HOW YOU ARE BUILT (use this when asked how you work or how to improve you; never invent training steps): ' +
+    'You are a Node.js server (one file, index.js) on Render free tier, with a single-page web app. You do not train or change any neural network: ' +
+    'the language models (Groq openai/gpt-oss-120b for answers, gpt-oss-20b for classifying, qwen for learning, Gemini as fallback) are hosted by others and cannot be retrained by you. ' +
+    'Everything you learn lives in the layers around them: a PostgreSQL database (Supabase, 500 MB free) for memories, self-learned notes, the learning log and this self record; ' +
+    'memory is found by keyword search, not by meaning (no embeddings yet). Each turn: a classifier picks the route and topic, free topic sources and Tavily search when needed, then the answer model. ' +
+    'Speech uses Deepgram (voice out and live listening). Real ways to improve you are changes to this code or data: better memory search (embeddings), better sources, better prompts, new tools and connectors, and lessons from mistakes.';
+
+let selfReady = null;
+async function ensureSelfTable() {
+    if (!pool || !process.env.DATABASE_URL) return false;
+    if (selfReady !== null) return selfReady;
+    const ok = await queryDatabase(`CREATE TABLE IF NOT EXISTS ${SELF_TABLE} (
+        id SERIAL PRIMARY KEY, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), kind TEXT NOT NULL,
+        ref TEXT, text TEXT NOT NULL)`);
+    selfReady = Boolean(ok);
+    return selfReady;
+}
+
+async function addSelfEntry(kind, text, ref = null) {
+    if (!(await ensureSelfTable())) return false;
+    const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+    if (!clean) return false;
+    if (ref) {
+        const seen = await queryDatabase(`SELECT id FROM ${SELF_TABLE} WHERE kind = $1 AND ref = $2 LIMIT 1`, [kind, ref]);
+        if (seen?.rows?.length) return false;
+    }
+    const saved = await queryDatabase(`INSERT INTO ${SELF_TABLE} (kind, ref, text) VALUES ($1, $2, $3) RETURNING id`, [kind, ref, clean]);
+    selfKnowledgeCache.at = 0;
+    return Boolean(saved?.rows?.length);
+}
+
+// On start: record what changed since the last deploy. Render sets RENDER_GIT_COMMIT and RENDER_GIT_REPO_SLUG;
+// the repo is public, so its commit messages can be read from GitHub without a key. Fails soft.
+async function recordDeploy() {
+    if (!(await ensureSelfTable())) return;
+    const sha = process.env.RENDER_GIT_COMMIT || '';
+    const slug = process.env.RENDER_GIT_REPO_SLUG || process.env.SELF_REPO_SLUG || '';
+    const ref = sha ? 'deploy:' + sha.slice(0, 12) : 'release:' + RELEASE_NOTES.length;
+    const seen = await queryDatabase(`SELECT id FROM ${SELF_TABLE} WHERE kind = 'deploy' AND ref = $1 LIMIT 1`, [ref]);
+    if (seen?.rows?.length) return;
+    let messages = [];
+    if (sha && slug && /^[\w.-]+\/[\w.-]+$/.test(slug)) {
+        try {
+            const prev = await queryDatabase(`SELECT ref FROM ${SELF_TABLE} WHERE kind = 'deploy' AND ref LIKE 'deploy:%' ORDER BY id DESC LIMIT 1`);
+            const prevSha = prev?.rows?.[0]?.ref?.slice(7);
+            const url = prevSha
+                ? `https://api.github.com/repos/${slug}/compare/${prevSha}...${sha}`
+                : `https://api.github.com/repos/${slug}/commits/${sha}`;
+            const r = await axios.get(url, { timeout: 8000, headers: { Accept: 'application/vnd.github+json', 'User-Agent': KEYLESS_USER_AGENT } });
+            const commits = Array.isArray(r.data?.commits) ? r.data.commits : [r.data];
+            messages = commits.map(c => String(c?.commit?.message || '').split('\n')[0].trim())
+                .filter(m => m && !/^(update|merge|wip|\.)\s*\S{0,20}$/i.test(m)).slice(-10);
+        } catch (error) { console.warn('[Self] Could not read commit messages:', error.response?.status || error.message); }
+    }
+    for (const m of messages) await addSelfEntry('change', m);
+    if (!messages.length) for (const note of RELEASE_NOTES) await addSelfEntry('change', note, 'note:' + note.slice(0, 40));
+    await addSelfEntry('deploy', `Deployed ${sha ? sha.slice(0, 7) : 'a new version'}${messages.length ? ` with ${messages.length} change(s)` : ''}`, ref);
+    console.log('[Self] Deploy recorded:', ref, messages.length, 'commit message(s)');
+}
+
+// After the user corrects JARVIS, turn the correction into a lesson (one background model call, daily-capped).
+async function learnFromCorrection(history, correction) {
+    try {
+        if (!(await ensureSelfTable()) || !takeBackgroundCall()) return;
+        const lastAnswer = [...history].reverse().find(t => t.role === 'assistant');
+        const asked = [...history].reverse().find(t => t.role === 'user');
+        if (!lastAnswer) return;
+        const raw = await generateReply([
+            { role: 'system', content: 'You write one short lesson for an assistant from a mistake it made. Return valid JSON only.' },
+            { role: 'user', content: `The user asked: ${JSON.stringify(String(asked?.content || '').slice(0, 300))}
+The assistant answered: ${JSON.stringify(String(lastAnswer.content).slice(0, 600))}
+The user then said: ${JSON.stringify(String(correction).slice(0, 300))}
+If the user is correcting a real mistake, write the lesson as "When X, do Y instead of Z" in at most 200 characters, general enough to apply next time, with no personal details. If it is not a correction of a mistake, set lesson to "".
+Return ONLY JSON: {"lesson":""}` }
+        ], { chain: CURIO_CHAIN, temperature: 0.2, max_tokens: 200, reasoningEffort: 'low', deadlineMs: 20000, priority: 'low' });
+        const lesson = String(JSON.parse(raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()).lesson || '').trim();
+        if (lesson.length >= 15 && !CURIO_INJECTION.test(lesson) && !looksPersonal(lesson)) {
+            await addSelfEntry('lesson', lesson);
+            console.log('[Self] Lesson saved:', lesson);
+        }
+    } catch (error) { console.warn('[Self] Lesson failed:', error.message); }
+}
+
+async function readSelfRecord(limits = { change: 6, lesson: 6, deploy: 1 }) {
+    if (!(await ensureSelfTable())) return { change: [], lesson: [], deploy: [] };
+    const out = {};
+    for (const [kind, n] of Object.entries(limits)) {
+        const r = await queryDatabase(`SELECT at, text FROM ${SELF_TABLE} WHERE kind = $1 ORDER BY id DESC LIMIT ${Number(n) || 5}`, [kind]);
+        out[kind] = r?.rows || [];
+    }
+    return out;
+}
+
+app.get('/self', async (req, res) => {
+    const record = await readSelfRecord({ change: 50, lesson: 50, deploy: 20 });
+    return res.json({ builtFrom: BUILT_FROM, ...record });
+});
+
 let selfKnowledgeCache = { at: 0, text: '' };
 async function buildSelfKnowledge() {
     if (Date.now() - selfKnowledgeCache.at < 60000 && selfKnowledgeCache.text) return selfKnowledgeCache.text;
@@ -3317,12 +3428,17 @@ async function buildSelfKnowledge() {
                 `${total?.rows?.[0]?.n ?? 0} self-learned note(s) kept.` +
                 (recent.length ? ` Most recent topics: ${recent.join('; ')}.` : '');
         }
+        const rec = await readSelfRecord();
+        const fmt = rows => rows.map(r => `${new Date(r.at).toISOString().slice(0, 10)}: ${r.text}`).join('; ');
+        if (rec.deploy.length) facts += ` Current version: ${rec.deploy[0].text} (${new Date(rec.deploy[0].at).toISOString().slice(0, 10)}).`;
+        if (rec.change.length) facts += ` Your recent changes (your own changelog): ${fmt(rec.change)}.`;
+        if (rec.lesson.length) facts += ` Lessons from your own mistakes (follow them): ${fmt(rec.lesson)}.`;
     } catch { /* the static part below still applies */ }
     const text = 'ABOUT YOURSELF (facts about this system; use them whenever you are asked about yourself, your learning or your memory, and never answer such questions from the language model\'s training data): ' +
         'You are J.A.R.V.I.S., a personal assistant built by your creator, who is also your user. A general-purpose language model is only the engine you run on; its training cutoff is not the limit of what you know. ' +
-        'You DO keep learning after deployment: about once an hour, when your user is away, you run a curiosity round. You read something (a topic he follows, the thread you chose last time, or a random Wikipedia or arXiv item), write a short note and save it with its source link. ' +
+        'Nobody hands you these notes and no developer feeds you updates: you read and write them yourself, so say "I read" or "I learned", never "I was updated" or "my developers provided". The changelog below is what your creator changed in your code. You DO keep learning after deployment: about once an hour, when your user is away, you run a curiosity round. You read something (a topic he follows, the thread you chose last time, or a random Wikipedia or arXiv item), write a short note and save it with its source link. ' +
         'You also keep notes about your user (anything personal is saved only with his approval) and learn his working preferences. Old self-learned notes fade if they never come up again, and he can see and undo everything in the Learn tab. ' +
-        (facts ? facts + ' ' : '') +
+        (facts ? facts + ' ' : '') + BUILT_FROM + ' ' +
         'When you use a self-learned note, say where and roughly when you learned it (for example "I read about it on arXiv on 17 December"); the notes are short summaries and are not verified, so say so when it matters. ' +
         'On opinion or analysis questions, separate what your notes or evidence say from your own guess, say when you have not checked something, and do not agree just to be agreeable. Do not call a product or paper "upcoming" or "new" unless a source says so.';
     selfKnowledgeCache = { at: Date.now(), text };
@@ -3333,7 +3449,7 @@ const STYLE_GUIDANCE = {
     brief: 'Answer style: brief. Give the answer in one to three sentences, leading with the answer itself. ' +
         'Add detail only if it would change what the user does or believes.',
     standard: 'Answer style: standard. Your replies are read aloud, so keep them short: two to four natural sentences (roughly 400 characters at most), leading with the answer. Go longer only when the user asks for depth, a plan or an explanation.',
-    detailed: 'Answer style: detailed. The user wants depth. Be thorough and well organised, in plain flowing sentences.'
+    detailed: 'Answer style: detailed. Your replies are read aloud, so start with the core answer in four to six plain sentences; add more only if the user explicitly asked for a full plan, report or step-by-step guide, otherwise end by offering to go deeper.'
 };
 
 const PLAIN_TEXT_RULES =
@@ -5126,6 +5242,7 @@ app.post('/chat', async (req, res) => {
             const session = conversations.get(sessionId);
             if (session) session.lastActivity = Date.now();
             scheduleLearningReview(sessionId);
+            if (DISPUTE_RE.test(cleanMessage) && previousHistory.length) learnFromCorrection(previousHistory, cleanMessage);
             persistSession(sessionId).then(() => maybeSummarise(sessionId));
 
             return res.json({
@@ -6540,7 +6657,7 @@ app.get('/connectors/briefing', async (req, res) => {
 
 // Test-only access to internals; never enabled in production.
 if (process.env.JARVIS_TEST_HOOKS === '1') {
-    global.__learn = { buildSelfKnowledge, formatMemories, apiFrankfurter, apiYahooQuote, apiEspnScoreboard, apiCricbuzzPage, apiArxivSearch, planKeylessSources, retrieveMemoryCandidates, runCuriosityRound, curioGate, curioFade, searchTavily, tavilyExtract, searchWeb, repairSeekClassification, validateSeekClassification, lastLiveQuestion, targetDay, evidenceMentionsDay, mergeSearches, DISPUTE_RE, NOT_STARTED_RE, unsupportedClaims, guardAgainstUnsupported, anchorRelativeDates, needsLiveSearch, guessSearchType, clearOAuthCache: () => { mcpOAuthTokens.clear(); mcpSessions.clear(); }, oauthSignedIn, forgetSession: id => conversations.delete(id), maybeSummarise, hydrateSession, persistSession, callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
+    global.__learn = { recordDeploy, learnFromCorrection, readSelfRecord, addSelfEntry, buildSelfKnowledge, formatMemories, apiFrankfurter, apiYahooQuote, apiEspnScoreboard, apiCricbuzzPage, apiArxivSearch, planKeylessSources, retrieveMemoryCandidates, runCuriosityRound, curioGate, curioFade, searchTavily, tavilyExtract, searchWeb, repairSeekClassification, validateSeekClassification, lastLiveQuestion, targetDay, evidenceMentionsDay, mergeSearches, DISPUTE_RE, NOT_STARTED_RE, unsupportedClaims, guardAgainstUnsupported, anchorRelativeDates, needsLiveSearch, guessSearchType, clearOAuthCache: () => { mcpOAuthTokens.clear(); mcpSessions.clear(); }, oauthSignedIn, forgetSession: id => conversations.delete(id), maybeSummarise, hydrateSession, persistSession, callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
         setUsed: n => { backgroundUsage.day = new Date().toISOString().slice(0, 10); backgroundUsage.count = n; },
         setIdleMs: ms => { LEARN_IDLE_MS = ms; } };
 }
@@ -6754,6 +6871,7 @@ const server = app.listen(PORT, async () => {
     }
 
     await initialiseAuth();
+    if (pool) recordDeploy().catch(error => console.warn('[Self] Deploy record failed:', error.message));
 });
 
 let isShuttingDown = false;
