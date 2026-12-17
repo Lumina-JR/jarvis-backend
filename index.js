@@ -2096,7 +2096,8 @@ async function searchWeb(query, plan = {}) {
         providers: providerOutcomes,
         sourceCount: search.sourceCount,
         independentSourceCount: search.independentSourceCount,
-        latencyMs: search.latencyMs
+        latencyMs: search.latencyMs,
+        top: search.results.slice(0, 5).map(r => `${independentPublisherKey(r.url) || r.source} ${r.publishedDate || ''}`.trim())
     }));
 
     return search;
@@ -4245,6 +4246,111 @@ async function handleMemoryDirective(classification, candidates, classifierOk) {
 // 11. CHAT ENDPOINT
 // ============================================================
 
+// ------------------------------------------------------------
+// Grounding rules enforced by code (the model only advises)
+// ------------------------------------------------------------
+// Questions about results, scores, news, prices or weather must be answered from live evidence, whatever
+// the classifier decided. The question is also anchored to an exact date so "yesterday" cannot drift.
+const LIVE_FACT_RE = /\b(yesterday'?s?|last night|score|scores|scorecard|result|results|who won|won the|winner|standings|fixtures?|match summary|match report|highlights|breaking|latest news|news|stock price|share price|price of|weather|forecast)\b/i;
+const NOT_LIVE_RE = /\b(what('s| is) (the )?(time|date|day)|remind me|my (calendar|email|mail|schedule))\b/i;
+function needsLiveSearch(message) { return LIVE_FACT_RE.test(message) && !NOT_LIVE_RE.test(message); }
+function guessSearchType(message) {
+    if (/\b(cricket|match|score|scores|scorecard|won|winner|ipl|odi|t20|test series|football|nba|nfl|tennis|standings|fixtures?)\b/i.test(message)) return 'sports';
+    if (/\b(weather|forecast|rain|temperature)\b/i.test(message)) return 'weather';
+    if (/\b(news|breaking|headline)\b/i.test(message)) return 'news_current_affairs';
+    return 'general_web';
+}
+function anchorRelativeDates(query, message, tzInfo) {
+    const timeZone = (tzInfo && isValidTimeZone(tzInfo.timeZone)) ? tzInfo.timeZone : resolveTimeZone();
+    const { y, m, d } = dateParts(timeZone, new Date());
+    let out = String(query || message || '');
+    const add = (word, offset) => {
+        if (!new RegExp('\\b' + word + "(?:'?s)?\\b", 'i').test(message)) return;
+        const day = formatDay(y, m, d, offset).replace(/^[A-Za-z]+,?\s*/, '');
+        if (!out.includes(day)) out += ` (${word}: ${day})`;
+    };
+    add('yesterday', -1); add('tomorrow', 1); add('today', 0);
+    if (/\blast night\b/i.test(message) && !/\byesterday/i.test(message)) { const day = formatDay(y, m, d, -1).replace(/^[A-Za-z]+,?\s*/, ''); if (!out.includes(day)) out += ` (last night: ${day})`; }
+    return out;
+}
+// The day the user means ("yesterday", "last night", "today", "tomorrow") as exact written forms, so a source about another day is noticed.
+function targetDay(message, tzInfo) {
+    const timeZone = (tzInfo && isValidTimeZone(tzInfo.timeZone)) ? tzInfo.timeZone : resolveTimeZone();
+    const { y, m, d } = dateParts(timeZone, new Date());
+    let offset = null, word = null;
+    if (/\byesterday/i.test(message)) { offset = -1; word = 'yesterday'; }
+    else if (/\blast night\b/i.test(message)) { offset = -1; word = 'last night'; }
+    else if (/\btomorrow/i.test(message)) { offset = 1; word = 'tomorrow'; }
+    else if (/\b(today|tonight)/i.test(message)) { offset = 0; word = 'today'; }
+    if (offset === null) return null;
+    const base = new Date(Date.UTC(y, m - 1, d + offset, 12));
+    const yy = base.getUTCFullYear(), mm = base.getUTCMonth(), dd = base.getUTCDate();
+    const month = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', month: 'long' }).format(base), mon = month.slice(0, 3);
+    const p2 = n => String(n).padStart(2, '0');
+    const variants = [`${dd} ${month} ${yy}`, `${month} ${dd}, ${yy}`, `${month} ${dd}`, `${dd} ${month}`, `${month} ${dd}th`, `${month} ${dd}st`, `${month} ${dd}nd`, `${month} ${dd}rd`,
+        `${dd}th ${month}`, `${dd}st ${month}`, `${dd}nd ${month}`, `${dd}rd ${month}`, `${dd} ${mon}`, `${mon} ${dd}`, `${yy}-${p2(mm + 1)}-${p2(dd)}`, `${p2(dd)}/${p2(mm + 1)}/${yy}`, `${p2(dd)}.${p2(mm + 1)}.${yy}`]
+        .map(v => v.toLowerCase());
+    return { word, offset, label: `${dd} ${month} ${yy}`, variants };
+}
+function evidenceMentionsDay(evidenceText, target) {
+    const text = String(evidenceText).toLowerCase();
+    return target.variants.some(v => new RegExp('(^|[^0-9a-z])' + v.replace(/[.\/]/g, '\\$&') + '(?![0-9])').test(text));
+}
+function mergeSearches(primary, secondary) {
+    const results = deduplicateResults([...(primary?.results || []), ...(secondary?.results || [])]).slice(0, 12);
+    const domains = new Set(results.map(r => independentPublisherKey(r.url)).filter(Boolean));
+    return { ...(primary?.ok ? primary : secondary), ok: results.length > 0, results, independentSourceCount: domains.size,
+        answer: [primary?.answer, secondary?.answer].filter(Boolean).join('\n\n').slice(0, 5000) || null };
+}
+const DISPUTE_RE = /\b(that('| i)?s? (is )?(not|wrong|incorrect)|that is not|not (the )?(right|correct|yesterday'?s?|today'?s?|that)|wrong (match|game|one|answer|day|date)|incorrect|you('re| are) wrong|check again|re-?check|try again|look again)\b/i;
+function lastLiveQuestion(history) {
+    for (let i = history.length - 1; i >= 0; i--) if (history[i].role === 'user' && needsLiveSearch(String(history[i].content || ''))) return String(history[i].content);
+    return null;
+}
+// "It has not started" about a day that has already passed cannot be right.
+const NOT_STARTED_RE = /\b(?:has|have|had)(?:n't| not)(?: yet)? (?:started|begun|begin|taken place|been played|commenced)|yet to (?:start|begin|take place)|not (?:yet )?(?:started|begun|begin|taken place|been played)|is scheduled|will (?:begin|start|be played)|upcoming/i;
+const PUBLISHER_NAMES = ['espn', 'cricinfo', 'cricbuzz', 'crictracker', 'bbc', 'reuters', 'associated press', 'guardian', 'al jazeera', 'ndtv', 'times of india', 'hindustan times', 'sky sports', 'bloomberg', 'cnn', 'wikipedia', 'the hindu', 'indian express'];
+// Numbers and named outlets in an answer that do not appear anywhere in the evidence the model was given.
+function unsupportedClaims(reply, evidenceText) {
+    const evidence = String(evidenceText).toLowerCase().replace(/(\d),(?=\d{3}\b)/g, '$1');
+    const text = String(reply).replace(/(\d),(?=\d{3}\b)/g, '$1');
+    const bad = new Set();
+    const monthRe = '(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*';
+    const re = /\b\d{1,4}(?:\/\d{1,3})?(?:\.\d+)?\b/g; let m;
+    while ((m = re.exec(text))) {
+        const tok = m[0], before = text.slice(Math.max(0, m.index - 14), m.index), after = text.slice(m.index + tok.length, m.index + tok.length + 14);
+        if (/^(19|20)\d\d$/.test(tok)) continue;                                              // years
+        if (!tok.includes('/') && Number(tok) < 10) continue;                                 // small counts
+        if (new RegExp('(^|\\s)' + monthRe + '\\s*$', 'i').test(before) || new RegExp('^\\s*(?:st|nd|rd|th)?\\s*(?:of\\s+)?' + monthRe, 'i').test(after)) continue;   // dates
+        if (/^\s*(am|pm|a\.m|p\.m|:)/i.test(after) || /:\s*$/.test(before)) continue;        // times
+        if (!tok.includes('/') && Number(tok) <= 31 && /\b(day|days|hour|hours|minute|minutes|years?|months?|weeks?|ago|over|overs|ov)\b/i.test(before + after)) continue;
+        if (!new RegExp('(^|[^0-9])' + tok.replace(/[.\/]/g, '\\$&') + '($|[^0-9])').test(evidence)) bad.add(tok);
+    }
+    const lower = text.toLowerCase();
+    for (const name of PUBLISHER_NAMES) if (new RegExp('\\b' + name + '\\b').test(lower) && !evidence.includes(name.replace(/\s+/g, '')) && !evidence.includes(name)) bad.add(name);
+    return [...bad].slice(0, 12);
+}
+// One corrective retry, then an honest caveat, so an unsupported answer never goes out looking verified.
+async function guardAgainstUnsupported({ reply, evidenceText, searchRequired, searchOk, regenerate }) {
+    if (!searchRequired) return { reply, flagged: [] };
+    let bad = unsupportedClaims(reply, evidenceText);
+    const figures = bad.filter(x => /\d/.test(x));
+    const outlets = bad.filter(x => !/\d/.test(x));
+    if (!outlets.length && figures.length < (searchOk ? 2 : 1)) return { reply, flagged: [] };
+    const note = searchOk
+        ? `CORRECTION REQUIRED: your draft contained figures or sources that do not appear in the live evidence: ${bad.join(', ')}. Rewrite the answer using ONLY facts stated in the evidence. If the evidence does not contain the result the user asked about, say plainly that you could not find it, and say which date you searched for. Do not name an outlet unless its URL is in the evidence.`
+        : `CORRECTION REQUIRED: no live evidence was retrieved, yet your draft stated specifics (${bad.join(', ')}). Do not state scores, results, prices or sources from memory. Say plainly that you could not check live data just now.`;
+    let retry = null;
+    try { retry = await regenerate(note); } catch { /* keep going with the caveat */ }
+    if (retry) {
+        const still = unsupportedClaims(retry, evidenceText);
+        if (!still.length) return { reply: retry, flagged: bad, retried: true };
+        bad = still; reply = retry;
+    }
+    if (!searchOk) return { reply: 'I could not retrieve live data for that just now, so I will not guess scores, results or sources. Please try again in a moment.', flagged: bad, retried: true, replaced: true };
+    return { reply: `${reply}\n\nNote: I could not find ${bad.slice(0, 6).join(', ')} in the sources I checked, so treat ${bad.length > 1 ? 'those details' : 'that detail'} as unverified.`, flagged: bad, retried: true };
+}
+
 app.post('/chat', async (req, res) => {
     const { message } = req.body || {};
 
@@ -4293,11 +4399,21 @@ app.post('/chat', async (req, res) => {
 
             // Conservative failure mode: if classification fails, continue with
             // internal knowledge only. Never auto-search on an uncertain route.
-            const route = seekResult.ok ? context.route : 'internal';
+            const disputeSubject = history.length && DISPUTE_RE.test(cleanMessage) ? lastLiveQuestion(history) : null;
+            const subjectMessage = disputeSubject || cleanMessage;   // "that's wrong" re-asks the earlier question
+            let route = seekResult.ok ? context.route : 'internal';
             const searchDecision = {
                 required: route === 'external' || route === 'hybrid',
                 reason: seekResult.ok ? route : 'classifier_unavailable'
             };
+            if ((!searchDecision.required || disputeSubject) && route !== 'clarify' && (needsLiveSearch(cleanMessage) || disputeSubject)) {
+                // Rule, not model: results, scores, news, prices and weather are never answered from memory.
+                searchDecision.required = true; searchDecision.reason = 'forced_live_fact'; route = 'external';
+                if (disputeSubject || !context.searchType || context.searchType === 'none') context.searchType = guessSearchType(subjectMessage);
+                if (disputeSubject) context.searchQuery = null;
+                context.verificationRequired = context.searchType === 'news_current_affairs';
+                context.minIndependentSources = context.minIndependentSources || 2;
+            }
 
             console.log('[Seek]', JSON.stringify({
                 ok: seekResult.ok,
@@ -4319,18 +4435,31 @@ app.post('/chat', async (req, res) => {
                 selectedMemoryCount: memories.length
             }));
 
-            let search = null;
+            let search = null, dayCheck = null;
 
             if (searchDecision.required) {
-                const searchQuery = context.searchQuery || cleanMessage;
-                console.log(`[Search] ${searchDecision.reason}: ${searchQuery.slice(0, 180)}`);
-                search = await searchWeb(searchQuery, {
+                const searchQuery = anchorRelativeDates(context.searchQuery || (disputeSubject ? `${subjectMessage} (previous answer was the wrong match; find the exact day asked)` : cleanMessage), subjectMessage, tzInfo);
+                console.log(`[Search] ${searchDecision.reason}: ${searchQuery.slice(0, 220)}`);
+                const searchPlan = {
                     searchType: context.searchType,
                     verificationRequired: context.verificationRequired,
                     minIndependentSources: context.minIndependentSources,
                     subtopic: context.searchSubtopic,
                     entity: context.searchEntity
-                });
+                };
+                search = await searchWeb(searchQuery, searchPlan);
+                const target = targetDay(subjectMessage, tzInfo);
+                if (target) {
+                    const dayText = () => formatSearchContext(search) + '\n' + (search?.answer || '');
+                    dayCheck = { target, found: evidenceMentionsDay(dayText(), target), secondSearch: false };
+                    if (!dayCheck.found) {
+                        // Nothing in the evidence is about the day asked: look again with the exact date before answering.
+                        console.log('[Search] no source mentions', target.label, '- searching again');
+                        const second = await searchWeb(`${subjectMessage.replace(/\b(the )?yesterday'?s?\b/i, '').trim()} ${target.label} final result scorecard match report`, searchPlan).catch(() => null);
+                        if (second?.ok) { search = mergeSearches(second, search); dayCheck.found = evidenceMentionsDay(dayText(), target); }
+                        dayCheck.secondSearch = true;
+                    }
+                }
             }
 
             const triageOperations = await proposalPromise;
@@ -4407,8 +4536,13 @@ app.post('/chat', async (req, res) => {
                           'unless multiple independent sources support it, prioritise primary sources ' +
                           'for official facts, and clearly report material disagreements or gaps. ' +
                           'Do not treat multiple URLs from the same publisher as independent confirmation. ' +
+                          'Check that the teams, match number and date in each source match what the user asked; if a source describes a different date or a different match in a series, do not use it as the answer. ' +
+                          'An event dated before today has already started or finished, so never say it has not started; if you only find a preview, say you could not find the result. ' +
                           'If the minimum independent-source threshold was not met, explicitly say so ' +
-                          'and avoid presenting the finding as independently verified.\n\n' + searchContext
+                          'and avoid presenting the finding as independently verified.\n\n' + searchContext +
+                          (dayCheck ? '\n\nDATE CHECK: The user is asking about ' + dayCheck.target.label + ' (' + dayCheck.target.word + '). ' + (dayCheck.found
+                              ? 'At least one source mentions that date; answer from sources that describe that exact date only.'
+                              : 'NO source in the evidence mentions that date' + (dayCheck.secondSearch ? ', even after a second search' : '') + '. Do not present any source as describing that day. Say you could not find coverage of that date yet; if you mention any other result, say which date it is from.') : '')
                         : 'A live search was required, but no provider returned usable results. ' +
                           'Do not guess current facts or invent sources. State that the information ' +
                           'could not be verified live.'
@@ -4437,9 +4571,25 @@ app.post('/chat', async (req, res) => {
                 adaptiveBudget: true,
                 deadlineMs: 55000
             });
+            const evidenceText = [formatSearchContext(search), search?.answer || '', cleanMessage, currentDateLine(tzInfo),
+                connectorTurn.notes.join('\n')].join('\n');
+            const regenerate = note => generateReply([...messages, { role: 'system', content: note }], {
+                max_tokens: answerTokenBudget(context.answerStyle, context.delivery), adaptiveBudget: true, deadlineMs: 40000 });
+            let draft = rawReply;
+            if (dayCheck && dayCheck.target.offset < 0 && NOT_STARTED_RE.test(draft)) {
+                console.log('[Guard] draft says a past day has not started; correcting');
+                try {
+                    draft = await regenerate(`CORRECTION REQUIRED: the user asked about ${dayCheck.target.label}, which is in the past (today is later), so the event cannot be "yet to start" or "scheduled". ` +
+                        'Re-read the evidence: report the result only if a source clearly describes that exact date; if you only found previews or other dates, say you could not find the result for that date and name what each source covers.');
+                } catch { /* keep the draft; the caveat below still applies */ }
+            }
+            const guarded = await guardAgainstUnsupported({
+                reply: draft, evidenceText, searchRequired: searchDecision.required, searchOk: Boolean(search?.ok), regenerate
+            });
+            if (guarded.flagged.length) console.log('[Guard] unsupported in draft:', JSON.stringify({ flagged: guarded.flagged, retried: Boolean(guarded.retried), replaced: Boolean(guarded.replaced) }));
             // The approval question is added by code, so the user always sees exactly what would change.
             const reply = normalizeResponseText(
-                proposal ? `${rawReply}\n\n${buildApprovalQuestion(proposal)}` : rawReply
+                proposal ? `${guarded.reply}\n\n${buildApprovalQuestion(proposal)}` : guarded.reply
             );
 
             history.push(
@@ -5617,7 +5767,7 @@ app.get('/connectors/briefing', async (req, res) => {
 
 // Test-only access to internals; never enabled in production.
 if (process.env.JARVIS_TEST_HOOKS === '1') {
-    global.__learn = { clearOAuthCache: () => { mcpOAuthTokens.clear(); mcpSessions.clear(); }, oauthSignedIn, forgetSession: id => conversations.delete(id), maybeSummarise, hydrateSession, persistSession, callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
+    global.__learn = { targetDay, evidenceMentionsDay, mergeSearches, DISPUTE_RE, NOT_STARTED_RE, unsupportedClaims, guardAgainstUnsupported, anchorRelativeDates, needsLiveSearch, guessSearchType, clearOAuthCache: () => { mcpOAuthTokens.clear(); mcpSessions.clear(); }, oauthSignedIn, forgetSession: id => conversations.delete(id), maybeSummarise, hydrateSession, persistSession, callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
         setUsed: n => { backgroundUsage.day = new Date().toISOString().slice(0, 10); backgroundUsage.count = n; },
         setIdleMs: ms => { LEARN_IDLE_MS = ms; } };
 }
