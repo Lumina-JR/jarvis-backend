@@ -3174,6 +3174,35 @@ function validSeekConfidence(value) {
         value >= 0 && value <= 1;
 }
 
+// Small models often slip on harmless details (a count of 1, a string "true", a missing empty array).
+// Repair those; anything structurally wrong still fails validation and falls back to the next model.
+function repairSeekClassification(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+    const v = { ...input };
+    const bool = x => x === true || x === 'true' ? true : x === false || x === 'false' ? false : x;
+    v.explicit_request = bool(v.explicit_request); v.verification_required = bool(v.verification_required);
+    if (v.verification_required === undefined || v.verification_required === null) v.verification_required = false;
+    if (v.explicit_request === undefined || v.explicit_request === null) v.explicit_request = false;
+    const n = Number(v.min_independent_sources);
+    v.min_independent_sources = Number.isFinite(n) ? Math.min(5, Math.max(2, Math.round(n))) : (v.verification_required ? 3 : 2);
+    const conf = x => typeof x === 'string' && x.trim() && Number.isFinite(Number(x)) ? Number(x) : x;
+    if (v.primary_seek && typeof v.primary_seek === 'object') v.primary_seek = { ...v.primary_seek, confidence: conf(v.primary_seek.confidence) };
+    if (v.secondary_seeks === undefined || v.secondary_seeks === null) v.secondary_seeks = [];
+    if (Array.isArray(v.secondary_seeks)) v.secondary_seeks = v.secondary_seeks.map(x => x && typeof x === 'object' ? { ...x, confidence: conf(x.confidence) } : x);
+    if (v.relevant_memory_keys === undefined || v.relevant_memory_keys === null) v.relevant_memory_keys = [];
+    for (const f of ['search_query', 'clarification_question', 'context_summary']) if (v[f] === undefined || v[f] === '') v[f] = f === 'context_summary' ? '' : null;
+    if (v.search_type && !SEARCH_TYPES.has(v.search_type)) v.search_type = v.knowledge_route === 'internal' ? 'none' : 'general_web';
+    if (typeof v.summary !== 'string' || !v.summary.trim()) v.summary = 'Message classified.';
+    const allowed = new Set(['standalone', 'correction', 'follow_up', 'clarification_request', 'answer_to_assistant', 'continuation', 'topic_shift']);
+    const r = v.context_resolution && typeof v.context_resolution === 'object' && !Array.isArray(v.context_resolution) ? { ...v.context_resolution } : {};
+    if (!allowed.has(r.relation)) r.relation = 'standalone';
+    if (typeof r.referent_summary !== 'string') r.referent_summary = '';
+    if (typeof r.response_guidance !== 'string') r.response_guidance = '';
+    r.resolved_facts = Array.isArray(r.resolved_facts) ? r.resolved_facts.slice(0, 5) : [];
+    v.context_resolution = r;
+    return v;
+}
+
 function validateSeekClassification(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new Error('Classification must be a JSON object.');
@@ -3406,15 +3435,16 @@ async function classifySeek(message, history = [], memoryCandidates = [], pendin
             response_format: { type: 'json_object' },
             validateResponse(value) {
                 try {
-                    validateSeekClassification(JSON.parse(value));
+                    validateSeekClassification(repairSeekClassification(JSON.parse(value)));
                     return true;
-                } catch {
+                } catch (error) {
+                    console.log('[Seek Classifier] rejected a model answer:', String(error.message).slice(0, 160));
                     return false;
                 }
             }
         });
         const parsed = JSON.parse(content);
-        return { ok: true, reason: null, classification: validateSeekClassification(parsed) };
+        return { ok: true, reason: null, classification: validateSeekClassification(repairSeekClassification(parsed)) };
     } catch (error) {
         console.error('[Seek Classifier Error]', {
             status: error.response?.status || null,
@@ -4264,6 +4294,14 @@ function anchorRelativeDates(query, message, tzInfo) {
     const timeZone = (tzInfo && isValidTimeZone(tzInfo.timeZone)) ? tzInfo.timeZone : resolveTimeZone();
     const { y, m, d } = dateParts(timeZone, new Date());
     let out = String(query || message || '');
+    if (/\b(yesterday|last night|tomorrow|today|tonight)/i.test(message)) {
+        // the model sometimes writes the wrong calendar day itself; the exact day is added below instead
+        const mon = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+        out = out.replace(new RegExp('\\b\\d{1,2}(?:st|nd|rd|th)?\\s+' + mon + '\\.?(?:,?\\s+\\d{4})?\\b', 'gi'), '')
+            .replace(new RegExp('\\b' + mon + '\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?\\b', 'gi'), '')
+            .replace(/\b\d{4}-\d{2}-\d{2}\b/g, '').replace(/\s{2,}/g, ' ').trim();
+    }
+    if (!out) out = String(message);
     const add = (word, offset) => {
         if (!new RegExp('\\b' + word + "(?:'?s)?\\b", 'i').test(message)) return;
         const day = formatDay(y, m, d, offset).replace(/^[A-Za-z]+,?\s*/, '');
@@ -4304,7 +4342,10 @@ function mergeSearches(primary, secondary) {
 }
 const DISPUTE_RE = /\b(that('| i)?s? (is )?(not|wrong|incorrect)|that is not|not (the )?(right|correct|yesterday'?s?|today'?s?|that)|wrong (match|game|one|answer|day|date)|incorrect|you('re| are) wrong|check again|re-?check|try again|look again)\b/i;
 function lastLiveQuestion(history) {
-    for (let i = history.length - 1; i >= 0; i--) if (history[i].role === 'user' && needsLiveSearch(String(history[i].content || ''))) return String(history[i].content);
+    for (let i = history.length - 1; i >= 0; i--) {
+        const text = String(history[i].content || '');
+        if (history[i].role === 'user' && needsLiveSearch(text) && !DISPUTE_RE.test(text)) return text;
+    }
     return null;
 }
 // "It has not started" about a day that has already passed cannot be right.
@@ -5767,7 +5808,7 @@ app.get('/connectors/briefing', async (req, res) => {
 
 // Test-only access to internals; never enabled in production.
 if (process.env.JARVIS_TEST_HOOKS === '1') {
-    global.__learn = { targetDay, evidenceMentionsDay, mergeSearches, DISPUTE_RE, NOT_STARTED_RE, unsupportedClaims, guardAgainstUnsupported, anchorRelativeDates, needsLiveSearch, guessSearchType, clearOAuthCache: () => { mcpOAuthTokens.clear(); mcpSessions.clear(); }, oauthSignedIn, forgetSession: id => conversations.delete(id), maybeSummarise, hydrateSession, persistSession, callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
+    global.__learn = { repairSeekClassification, validateSeekClassification, lastLiveQuestion, targetDay, evidenceMentionsDay, mergeSearches, DISPUTE_RE, NOT_STARTED_RE, unsupportedClaims, guardAgainstUnsupported, anchorRelativeDates, needsLiveSearch, guessSearchType, clearOAuthCache: () => { mcpOAuthTokens.clear(); mcpSessions.clear(); }, oauthSignedIn, forgetSession: id => conversations.delete(id), maybeSummarise, hydrateSession, persistSession, callGoogleCalendarTool, apiCricketLive, collectCricinfoMatches, describeCricinfoMatch, independentPublisherKey, isPrivateAddress, validateConnectorUrl, encryptToken, decryptToken, runLearningReview, purgeExpiredBin, resetBackground: () => { backgroundUsage.count = 0; },
         setUsed: n => { backgroundUsage.day = new Date().toISOString().slice(0, 10); backgroundUsage.count = n; },
         setIdleMs: ms => { LEARN_IDLE_MS = ms; } };
 }
